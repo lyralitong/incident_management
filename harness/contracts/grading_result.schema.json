@@ -6,9 +6,28 @@
   "properties": {
     "status": {"enum": ["computed", "pending", "blocked"]},
     "final_grade": {"type": ["string", "null"]},
+    "highest_core_grade": {"type": ["string", "null"]},
+    "business_results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["business", "status", "final_grade", "highest_core_grade", "metrics", "evidence", "uncertainties"],
+        "properties": {
+          "business": {"type": "string"},
+          "status": {"enum": ["computed", "pending", "blocked"]},
+          "final_grade": {"type": ["string", "null"]},
+          "highest_core_grade": {"type": ["string", "null"]},
+          "metrics": {"type": "array", "items": {"type": "object"}},
+          "evidence": {"type": "array", "items": {"type": "object"}},
+          "uncertainties": {"type": "array", "items": {"type": "string"}}
+        },
+        "additionalProperties": true
+      }
+    },
     "metrics": {"type": "array", "items": {"type": "object"}},
     "evidence": {"type": "array", "items": {"type": "object"}},
     "policy_version": {"type": "string", "minLength": 1},
+    "report_markdown": {"type": "string", "minLength": 1},
     "l0s": {"type": ["object", "null"]},
     "uncertainties": {"type": "array", "items": {"type": "string"}}
   },

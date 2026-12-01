@@ -72,6 +72,8 @@ def detect_recovery_start(
             i += 1
             continue
         if value == valley:
+            # For a flat-bottom trough, report the last bucket in the plateau.
+            valley_index = i
             i += 1
             continue
         confirmation_rows = rows[i + 1 : i + 1 + confirmations]

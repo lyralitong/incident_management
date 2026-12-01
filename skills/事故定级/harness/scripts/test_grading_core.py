@@ -24,6 +24,15 @@ class GradingCoreTests(unittest.TestCase):
         self.assertEqual(result["candidate_time"], "2026-10-12T14:51:00+08:00")
         self.assertEqual(result["rejected_candidates"][0]["candidate"], "2026-10-12T14:49:00+08:00")
 
+    def test_flat_valley_uses_last_minute_of_plateau(self):
+        records = [
+            {"__time": f"2026-10-12T14:{minute:02d}:00+08:00", "num": value}
+            for minute, value in [(48, 9590), (49, 9590), (50, 9590), (51, 9675), (52, 10041), (53, 10844)]
+        ]
+        result = detect_recovery_start(records, "num")
+        self.assertEqual(result["valley_time"], "2026-10-12T14:50:00+08:00")
+        self.assertEqual(result["candidate_time"], "2026-10-12T14:51:00+08:00")
+
     def test_inclusive_minute_points(self):
         from datetime import datetime
         start = datetime.fromisoformat("2026-10-12T14:41:00+08:00")

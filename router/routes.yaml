@@ -19,8 +19,17 @@ routes:
     skill: skills/事故定级/SKILL.md
     harness: skills/事故定级/harness
     mode: workflow
-    required_inputs: [business, incident_time]
-    optional_inputs: [impact_metrics]
+    entrypoint:
+      working_directory: project_root
+      command: [python3, skills/事故定级/harness/scripts/run_incident_grading.py]
+      input: json_stdin_or_case_file
+      output: json_stdout
+      exit_code_meaning:
+        0: computed
+        2: pending_or_blocked
+    required_inputs: [incident_time, timezone]
+    required_one_of: [[business], [businesses]]
+    optional_inputs: [impact_metrics, mitigation_time, recovery_time, baseline_date]
     output_contract: harness/contracts/grading_result.schema.json
     side_effects: [create_local_evidence_file]
   - id: incident-attribution

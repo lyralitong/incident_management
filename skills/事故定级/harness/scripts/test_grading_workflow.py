@@ -1,9 +1,35 @@
 import unittest
 
-from grading_workflow import compute_result
+from grading_workflow import aggregate_business_results, compute_result
 
 
 class GradingWorkflowTests(unittest.TestCase):
+    def test_case_aggregate_uses_highest_completed_business_grade(self):
+        result = aggregate_business_results(
+            [
+                {"business": "企业级", "status": "computed", "final_grade": "P3", "highest_core_grade": "P3", "metrics": [{"metric_name": "接驾量"}], "evidence": [{"source": "enterprise"}], "uncertainties": []},
+                {"business": "网约车", "status": "computed", "final_grade": "P1", "highest_core_grade": "P1", "metrics": [{"metric_name": "完单量"}], "evidence": [{"source": "ride"}], "uncertainties": []},
+            ],
+            "test-policy",
+        )
+        self.assertEqual(result["status"], "computed")
+        self.assertEqual(result["final_grade"], "P1")
+        self.assertEqual(result["highest_core_grade"], "P1")
+        self.assertEqual([item["business"] for item in result["metrics"]], ["企业级", "网约车"])
+        self.assertEqual([item["business"] for item in result["evidence"]], ["企业级", "网约车"])
+
+    def test_case_grade_stays_pending_when_any_business_is_unresolved(self):
+        result = aggregate_business_results(
+            [
+                {"business": "企业级", "status": "computed", "final_grade": "P3", "highest_core_grade": "P3", "metrics": [], "evidence": [], "uncertainties": []},
+                {"business": "网约车", "status": "pending", "final_grade": None, "highest_core_grade": None, "metrics": [], "evidence": [], "uncertainties": ["基线待定"]},
+            ],
+            "test-policy",
+        )
+        self.assertEqual(result["status"], "pending")
+        self.assertIsNone(result["final_grade"])
+        self.assertIn("网约车：基线待定", result["uncertainties"])
+
     def test_result_envelope_is_stable_and_uses_highest_grade(self):
         records = [
             {"__time": f"2026-10-12T14:{minute:02d}:00+08:00", "num": value}
