@@ -23,6 +23,7 @@
           "mitigation_time": {"type": "string"},
           "end_time": {"type": "string"},
           "recovery_time": {"type": "string"},
+          "confirmed_fault_recovery": {"$ref": "#/$defs/confirmedFaultRecovery"},
           "baseline_date": {"type": "string"},
           "impact_of_daily_total": {},
           "baseline_day_total": {},
@@ -35,7 +36,15 @@
     "incident_time": {"type": "string", "minLength": 1},
     "timezone": {"const": "Asia/Shanghai"},
     "impact_metrics": {"type": "array", "items": {"type": "string"}},
+    "confirmed_fault_recovery": {"$ref": "#/$defs/confirmedFaultRecovery"},
     "source": {"enum": ["user", "system", "document", "mixed"]}
   },
-  "additionalProperties": true
+  "additionalProperties": true,
+  "$defs": {
+    "confirmedFaultRecovery": {
+      "type": "object",
+      "description": "人工核实后采用的谷底时间，键为大盘指标 ID",
+      "additionalProperties": {"type": "string", "minLength": 1}
+    }
+  }
 }

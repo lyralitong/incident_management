@@ -18,7 +18,7 @@ class GradingWorkflowTests(unittest.TestCase):
         self.assertEqual([item["business"] for item in result["metrics"]], ["企业级", "网约车"])
         self.assertEqual([item["business"] for item in result["evidence"]], ["企业级", "网约车"])
 
-    def test_case_grade_stays_pending_when_any_business_is_unresolved(self):
+    def test_case_keeps_highest_completed_grade_when_business_is_unresolved(self):
         result = aggregate_business_results(
             [
                 {"business": "企业级", "status": "computed", "final_grade": "P3", "highest_core_grade": "P3", "metrics": [], "evidence": [], "uncertainties": []},
@@ -27,8 +27,22 @@ class GradingWorkflowTests(unittest.TestCase):
             "test-policy",
         )
         self.assertEqual(result["status"], "pending")
-        self.assertIsNone(result["final_grade"])
+        self.assertEqual(result["final_grade"], "P3")
+        self.assertEqual(result["final_grade_scope"], "available_businesses")
         self.assertIn("网约车：基线待定", result["uncertainties"])
+
+    def test_case_keeps_pending_attribution_when_another_business_is_blocked(self):
+        result = aggregate_business_results(
+            [
+                {"business": "花小猪", "status": "pending", "uncertainties": ["再次下跌待确认"]},
+                {"business": "代驾", "status": "blocked", "uncertainties": ["监控无数据"]},
+            ],
+            "test-policy",
+        )
+        self.assertEqual(result["status"], "pending")
+        self.assertIsNone(result["final_grade"])
+        self.assertIn("花小猪：再次下跌待确认", result["uncertainties"])
+        self.assertIn("代驾：监控无数据", result["uncertainties"])
 
     def test_result_envelope_is_stable_and_uses_highest_grade(self):
         records = [

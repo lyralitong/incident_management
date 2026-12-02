@@ -6,7 +6,9 @@ import json
 import math
 import re
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 
 from openpyxl import Workbook, load_workbook
@@ -26,6 +28,8 @@ def timestamp(value):
 
 
 def numeric(value):
+    if isinstance(value, Decimal):
+        value = int(value) if value.is_finite() and value == value.to_integral_value() else float(value)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"指标值必须是 JSON 数字，收到 {value!r}")
     if not math.isfinite(value) or value < 0:
@@ -33,10 +37,12 @@ def numeric(value):
     return value
 
 
-def minute_series(records, start, end):
+def minute_series(records, start, end, field=None):
     if not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
         raise ValueError("records 必须是监控返回的记录数组，不能是错误信封")
-    field = next((f for f in FIELDS if any(f in r for r in records)), None)
+    field = field or next((f for f in FIELDS if any(f in r for r in records)), None)
+    if field and records and not any(field in record for record in records):
+        raise ValueError(f"监控记录缺少指定数值字段：{field}")
     if records and field is None:
         raise ValueError("记录中没有 order_cnt、num 或 y 数值字段")
     points = {}
@@ -58,22 +64,24 @@ def prepare(payload):
         if not isinstance(payload.get(key), str) or not payload[key].strip():
             raise ValueError(f"缺少非空字符串 {key}")
     start = timestamp(payload["incident_start"])
-    recovery = timestamp(payload["recovery_start"])
+    legacy_window = "fault_recovery_time" not in payload
+    recovery = timestamp(payload["recovery_start"] if legacy_window else payload["fault_recovery_time"])
     if recovery < start:
-        raise ValueError("开始恢复时间早于开始下跌时间")
+        raise ValueError("故障恢复时间早于开始下跌时间")
     baseline_date = date.fromisoformat(payload["baseline_date"])
-    if baseline_date >= start.date():
-        raise ValueError("同比日期必须是故障日期之前的历史日期")
-    shift = timedelta(days=(baseline_date - start.date()).days)
+    reference_date = date.fromisoformat(payload.get("reference_date", start.date().isoformat()))
+    if baseline_date >= reference_date:
+        raise ValueError("同比日期必须早于事故参考日期")
+    shift = timedelta(days=(baseline_date - reference_date).days)
     fault_start = start.replace(second=0, microsecond=0)
     fault_end = recovery.replace(second=0, microsecond=0)
     window_start = fault_start - 10 * MINUTE
     window_end = fault_end + 10 * MINUTE
     actual, actual_field = minute_series(
-        payload["incident_records"], window_start, window_end
+        payload["incident_records"], window_start, window_end, payload.get("incident_value_field")
     )
     baseline, baseline_field = minute_series(
-        payload["baseline_records"], window_start + shift, window_end + shift
+        payload["baseline_records"], window_start + shift, window_end + shift, payload.get("baseline_value_field")
     )
     rows = []
     t = window_start
@@ -102,7 +110,8 @@ def prepare(payload):
         "business": payload["business"],
         "metric": payload["metric_name"],
         "incident_start": start.isoformat(),
-        "recovery_start": recovery.isoformat(),
+        **({"recovery_start": recovery.isoformat()} if legacy_window else {"fault_recovery_time": recovery.isoformat()}),
+        "reference_date": reference_date.isoformat(),
         "baseline_date": baseline_date.isoformat(),
         "window_start": window_start.isoformat(),
         "window_end": window_end.isoformat(),
@@ -193,12 +202,18 @@ def write_item(book, item, index):
 
 
 def export(inputs, output):
+    return export_payloads(
+        [json.loads(path.read_text(encoding="utf-8")) for path in inputs], output
+    )
+
+
+def export_payloads(payloads, output):
     if output.suffix.lower() != ".xlsx":
         raise ValueError("输出必须是 .xlsx 文件")
     if output.exists():
         raise ValueError(f"输出文件已存在，请使用新的文件名：{output}")
     # Validate every input before writing a workbook.
-    items = [prepare(json.loads(path.read_text(encoding="utf-8"))) for path in inputs]
+    items = [prepare(payload) for payload in payloads]
     book = Workbook()
     book.remove(book.active)
     info = book.create_sheet("计算依据")
@@ -212,14 +227,24 @@ def export(inputs, output):
     for col, width in {"A": 10, "B": 18, "C": 30, "D": 85}.items():
         info.column_dimensions[col].width = width
     output.parent.mkdir(parents=True, exist_ok=True)
-    book.save(output)
-    check = load_workbook(output, read_only=True, data_only=True)
-    try:
-        for name, item in zip(names, items):
-            if check[name].max_row != len(item["rows"]) + 2:
-                raise ValueError(f"Excel 回读行数不符：{name}")
-    finally:
-        check.close()
+    with TemporaryDirectory(dir=output.parent) as staging:
+        staged = Path(staging) / output.name
+        book.save(staged)
+        with staged.open("rb") as stream:
+            check = load_workbook(stream, read_only=True, data_only=True)
+            try:
+                formulas = {(index, field): value for index, _, field, value
+                            in check["计算依据"].iter_rows(min_row=2, values_only=True)}
+                for index, (name, item) in enumerate(zip(names, items), 1):
+                    if check[name].max_row != len(item["rows"]) + 2:
+                        raise ValueError(f"Excel 回读行数不符：{name}")
+                    for field in ("A", "B", "I", "C"):
+                        expected = item["summary"][field]
+                        if expected is not None and not math.isclose(formulas[(index, field)], expected, rel_tol=1e-12):
+                            raise ValueError(f"Excel 回读 {field} 不符：{name}")
+            finally:
+                check.close()
+        staged.rename(output)
     return {"output": str(output.resolve()), "metrics": [i["summary"] for i in items]}
 
 

@@ -4,6 +4,15 @@ from report_renderer import render_incident_grading_report, validate_incident_gr
 
 
 class ReportRendererTests(unittest.TestCase):
+    def test_validator_rejects_reordered_fields_and_validates_empty_result(self):
+        report = render_incident_grading_report({"status": "blocked"})
+        validate_incident_grading_report(report, 1)
+        lines = report.splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith("故障时段："))
+        lines[start], lines[start + 1] = lines[start + 1], lines[start]
+        with self.assertRaisesRegex(ValueError, "字段顺序"):
+            validate_incident_grading_report("\n".join(lines), 1)
+
     def test_fixed_report_has_required_field_order_and_business_breakdown(self):
         result = {
             "status": "pending",
@@ -37,7 +46,8 @@ class ReportRendererTests(unittest.TestCase):
     def test_case_uses_highest_available_business_grade_when_full_grade_is_pending(self):
         report = render_incident_grading_report({
             "status": "pending",
-            "final_grade": None,
+            "final_grade": "P3",
+            "final_grade_scope": "available_businesses",
             "business_results": [
                 {"business": "企业级", "highest_core_grade": "P5", "metrics": []},
                 {"business": "网约车", "highest_core_grade": "P3", "metrics": []},
@@ -46,6 +56,24 @@ class ReportRendererTests(unittest.TestCase):
         self.assertIn("最终定级：P3（按当前已获取信息）", report)
         self.assertIn("受影响业务方：企业级，定级：P5", report)
         self.assertIn("受影响业务方：网约车，定级：P3", report)
+
+    def test_direct_business_report_includes_standard_clause_and_financial_amount(self):
+        report = render_incident_grading_report({
+            "status": "computed",
+            "final_grade": "P2",
+            "business_results": [{
+                "business": "企业级", "status": "computed", "final_grade": "P2", "metrics": [],
+                "grading_factors": [{
+                    "category": "financial_loss", "grade": "P2", "loss_amount": "12500",
+                    "currency": "CNY", "standard_clause": "P2 资损金额区间",
+                    "reason": "12500 CNY 命中 P2 区间", "standard_url": "https://example/standard",
+                }],
+                "evidence": [{"standard_url": "https://example/standard", "standard": {"title": "企业级标准"}}],
+            }],
+        })
+        self.assertIn("最终定级：P2", report)
+        self.assertIn("影响指标量级：资损金额 12500 CNY", report)
+        self.assertIn("标准条款：P2 资损金额区间", report)
 
 
 if __name__ == "__main__":

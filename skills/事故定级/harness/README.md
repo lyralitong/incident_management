@@ -24,15 +24,15 @@ NORMALIZE_INPUT
 → RESOLVE_MAPPING
 → FETCH_STANDARD
 → FETCH_TIMESERIES
-→ DETECT_FAULT_WINDOW
 → SELECT_BASELINE
+→ DETECT_FAULT_WINDOW
 → COMPUTE_GRADING
 → COMPUTE_L0S
 → EXPORT_EVIDENCE
 → VALIDATE_RESULT
 ```
 
-每个状态的输出必须是 JSON 产物，并记录 `policy_version`、数据源、窗口、字段、过滤维度和错误。缺失或不一致时状态为 `pending`/`blocked`，不让模型越过校验继续生成确定结论。
+每个状态的输出必须是 JSON 产物，并记录 `policy_version`、数据源、窗口、字段、过滤维度和错误。缺失或不一致时状态为 `pending`/`blocked`，不让模型越过校验继续生成确定结论。只要任一业务已取得可核验等级，顶层仍返回已取得等级中的最高者并标记为当前结论，同时保留未完成状态和缺口。
 
 ## 当前迁移策略
 
@@ -42,14 +42,16 @@ NORMALIZE_INPUT
 
 ## 运行定级 workflow
 
+附加 `--evidence-xlsx /完整路径/证据.xlsx` 可将已确认的指标窗口和所选基线导出为分钟对照工作簿。报告链接只引用通过回读的文件。评测入口为 `scripts/run_grading_evaluation.py`，逐条运行 CLI，保存输入、状态、输出和证据。用 `--analysis` 提供按样本编号组织的差异说明，并用 `--output` 指定输出文件名（无扩展名），生成逐条完整定级报告和 JSONL。
+
 Router 登记的实际入口为 `skills/事故定级/harness/scripts/run_incident_grading.py`，工作目录为项目根目录。输入为一个 JSON 对象，经 stdin 或文件传入。支持兼容旧格式的单业务 `business` 字段，也支持多业务 `businesses` 数组。每个数组对象应包含 `business`，可独立设置 `impact_metrics`、时间、基线和责任信息；未单独设置的值继承 case 顶层。示例：
 
 ```bash
 printf '%s' '{"incident_time":"2026-09-11 17:11","timezone":"Asia/Shanghai","businesses":[{"business":"企业级","impact_metrics":["接驾量"]},{"business":"网约车","impact_metrics":["完单量"]}]}' | python3 skills/事故定级/harness/scripts/run_incident_grading.py
 ```
 
-输出的 `business_results[]` 按业务分别包含状态、指标、该业务最高核心指标路径等级、标准/大盘证据和不确定性。顶层 `highest_core_grade` 只汇总各业务的核心指标路径等级，用于诊断。顶层 `final_grade` 仅在所有业务都完成各自适用维度评估后，取各业务最终等级中的最高者。计算过程中不合并不同业务的指标值、基线、时长或影响比例。任一业务 pending/blocked 时保留每条业务结果，整体最终等级为空。CLI 同时返回 `report_markdown`，作为用户可读报告，按固定字段顺序渲染并校验。
+输出的 `business_results[]` 按业务分别包含状态、指标、定级因素、已取得等级、标准/大盘证据和不确定性。顶层 `highest_core_grade` 汇总各业务已取得的核心指标路径等级。顶层 `final_grade` 取已取得等级中的最高者；若仍有业务或适用维度未完成，`final_grade_scope` 标记为 `available_businesses`，报告注明“按当前已获取信息”。计算过程中不合并不同业务的指标值、基线、时长或影响比例。CLI 同时返回 `report_markdown`，作为用户可读报告，按固定字段顺序渲染并校验。
 
-入口使用 `dws` wrapper 只读拉取 Cooper 标准，通过 `mcporter` 调用 `observe-cn.woater_query_metric_timeseries` 读取指定查询范围及基线，校验 `order_cnt`、`num`、`y` 数值字段和重复分钟，再把可评估结果传给 `grading_workflow.compute_result`。货运等看板维度会从映射表 URL 解析并完整传入。`endTime` 按接口排他语义延后一分钟。
+入口使用 `dws` wrapper 只读拉取 Cooper 标准。wrapper 优先读取 `DWS_WRAPPER` 环境变量，支持 `~` 展开；未配置时自动探测 `~/.agents/skills/.../dws-unix.sh` 和 `~/.codex/skills/.../dws-unix.sh`。监控通过 `mcporter` 调用 `observe-cn.woater_query_metric_timeseries` 读取业务指标，校验 `order_cnt`、`num`、`y` 数值字段和重复分钟，再把可评估结果传给 `grading_workflow.compute_result`。数据故障、资损故障和监控报警异常直接按 Cooper 标准定级，不调用大盘 MCP。货运等看板维度会从映射表 URL 解析并完整传入。`endTime` 按接口排他语义延后一分钟。
 
-适配器会自动按事故前 30 分钟水平和事故参考时间前后 10 分钟内的持续下跌证据识别开始时间。故障计算窗口截止于谷底分钟桶并含首尾分钟桶，谷底后的开始回升候选、确认桶和完全恢复时间分别留痕，不混入故障窗口。基线先查前一天和上周同期，触发差异条件后查上两周和上三周，对参与比较的日期取全天总量。企业级、网约车核心指标规则已迁移为可执行规则，其他业务仍需逐条迁移。核心功能、体验、资损和适用的舆情/政府侧规则尚未接入完整证据源，因此这两个业务可以得到独立核心指标等级，但完整维度未评估时 case 最终等级仍保持 `pending`。
+适配器先比较事故参考日期前一天、前一周的同分钟曲线，使用早于起点搜索区间的 4 小时归一化误差选基线。首轮没有完整且误差 ≤5% 的曲线时，再加入前两周和前三周。选定后，以参考分钟为比较点向后 10 分钟查找第一个下降点，用后续整体走势和同期基线确认，允许短暂反弹。向后未识别时，回看参考分钟本身和前 10 分钟。故障恢复时间取总体下跌阶段的谷底，由后续 5 分钟整体回升确认。统计窗口含首尾分钟，整体回升起点和完全恢复分别留痕。整体回升后再次出现下降趋势时，`recovery.phases` 保存各阶段的候选谷底及趋势证据，`recovery.status` 为 `needs_attribution`。该指标待定，直至在对应业务对象提交 `confirmed_fault_recovery`（大盘指标 ID → 已核实的候选谷底时间）。确认窗口后取所选基线日全天总量并完成指标定级。已取得的其他指标等级可用于当前 case 结论。

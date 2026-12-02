@@ -1,6 +1,6 @@
 ---
 name: incident-grading
-version: 2
+version: 5
 kind: skill
 harness: ./harness
 policy: ./harness/policies/incident-grading-policy.md
@@ -15,10 +15,12 @@ description: 通过定级 harness 完成事故指标取数、故障窗口识别�
 
 - 业务方、指标、时间和时区归一化；
 - 大盘映射、完整维度参数解析和监控取数；
-- 历史同分钟基线候选、事故开始、开始回升、完全恢复时间识别；
+- 历史同分钟基线选择、事故开始、谷底恢复时间、再次下跌和完全恢复时间识别；
 - A/B/I/C、下跌比例、累计影响、等级和 L0S 公式；
 - 缺失、重复、非法值、权限失败和证据完整性检查；
 - Excel 生成、回读校验和结构化结果输出。
+
+数据故障、资损故障和监控报警异常按对应定级标准直接判定，不查询业务大盘曲线。只有业务核心指标影响才执行监控取数、故障窗口和基线计算。资损使用对应受影响业务的条款及实际金额、币种，不同业务的金额阈值不得混用。监控误报按标准固定为 P7，监控漏报沿用被漏报业务等级。
 
 政策原文和现行口径保存在 `harness/policies/incident-grading-policy.md`。政策升级必须产生新的 `policy_version`，不能只编辑本文件中的提示语。
 
@@ -54,7 +56,7 @@ Router 创建 `run_manifest` 后调用领域 harness，输入至少包含：
     }
   ],
   "execution_date": "2026-11-13",
-  "policy_version": "2026-11-12"
+  "policy_version": "2026-12-02.3"
 }
 ```
 
@@ -67,19 +69,40 @@ NORMALIZE_INPUT
 → RESOLVE_MAPPING
 → FETCH_STANDARD
 → FETCH_TIMESERIES
-→ DETECT_FAULT_WINDOW
 → SELECT_BASELINE
+→ DETECT_FAULT_WINDOW
 → COMPUTE_GRADING
 → COMPUTE_L0S
 → EXPORT_EVIDENCE
 → VALIDATE_RESULT
 ```
 
-任一指标或业务线取数失败时，记录该业务对应错误和大盘链接，继续处理其他互不依赖的指标与业务线。每条 `business_results[]` 独立返回 `status`、指标明细、最高核心指标路径等级、该业务最终等级、证据和不确定性。整体结果提供 `highest_core_grade` 供诊断；只有所有业务线都完成全部适用维度评估后，才将各业务线 `final_grade` 取最高值写入 case 的 `final_grade`。任一业务线仍为 `pending` 或 `blocked` 时，case 最终等级为空，并逐条保留成功、待定或阻断原因。
+任一指标或业务线取数失败时，记录该业务对应错误和大盘链接，继续处理其他互不依赖的指标与业务线。每条 `business_results[]` 独立返回 `status`、指标明细、定级因素、该业务等级、证据和不确定性。各业务已取得的等级都参与 case 最高等级计算，包括业务仍有其他维度待核验但核心指标已有等级的情况。部分业务待定时，仍输出已有等级中的最高者，并标注“按当前已获取信息”；待定业务单独显示待定原因。没有任何业务取得等级时，case 等级才为待定。各业务证据和影响始终独立。
 
-窗口识别使用事故前 30 分钟正常水平和事故时间前后 10 分钟内的持续下降证据。定级故障时段从首个持续下跌分钟桶到谷底分钟桶，含首尾分钟桶；开始回升另记为谷底后的首个上升分钟，并用后续两分钟确认；完全恢复取达到正常水平 95% 且后续 10 分钟不低于 90% 的首分钟。基线先比较前一天和上周同期；两者均偏离正常水平、彼此差异超过 20%或数据不可用时，扩展比较上两周和上三周，并查询候选日全天总量。无法形成稳定基线时只阻断该业务线。
+每个指标先比较事故参考日期的前一天和前一周。使用早于起点搜索区间的 4 小时同分钟曲线，计算归一化绝对误差。首轮有数据完整且误差不超过 5% 的候选时，从两天中选最贴合的一天。首轮没有符合条件的候选时，再加入前两周和前三周，从所有数据完整的候选中选误差最小的一天。误差相同时优先使用用户偏好的候选日期，其次取较近日期。显式传入 `baseline_date_mode: "fixed"` 时使用用户指定的历史日期。报告记录选择阶段和各候选误差或缺口。
 
-本地 harness 运行入口为 `harness/scripts/run_incident_grading.py`。入口通过 `dws doc fetch` 读取 Cooper 标准，通过 `mcporter call observe-cn.woater_query_metric_timeseries` 取数，自动沿用映射表完整维度。企业级和网约车核心指标规则已迁移；其他业务按迁移状态判断规则覆盖范围。基线不稳定、适用规则未迁移或其他适用定级维度未评估时必须保留 `pending`，不得把核心指标等级冒充事故最终等级。
+选定基线后，先用用户给出的参考分钟作为比较点，向后 10 分钟逐分钟寻找实际值和实际值相对同期基线的比值都开始下降、且后续总体走低的首分钟。允许中间短暂回升，以候选点后的整体走势确认，取消起点判定中的固定 90% 低位门槛。向后未找到起点时，检查参考分钟本身及前 10 分钟。沿总体下降趋势取实际最低点，由后续整体回升确认故障恢复时间。故障时长和 A/B/I 都包含起点和谷底，整体回升起点和完全恢复分别留痕。
+
+整体回升后再次出现总体下降、且相对同期基线的表现变差时，列出回升、二次下跌及候选谷底的时间和数值，请用户核实是否由故障尚未恢复引起，以及采用哪个谷底。归因未确认时，该指标的恢复时间、时长、影响量和等级保持待定。确认后在对应业务对象中传入 `confirmed_fault_recovery: {"<大盘指标 ID>":"<确认的谷底时间>"}` 复算。
+
+本地 harness 运行入口为 `harness/scripts/run_incident_grading.py`。入口通过 `dws doc fetch` 读取 Cooper 标准，通过 `mcporter call observe-cn.woater_query_metric_timeseries` 取数，自动沿用映射表完整维度。数据、资损和监控报警异常直接读取相应定级标准，执行时不调用监控 MCP。直接定级对象需要提供 `incident_category` 和 `direct_assessment`；数据/资损评估包含 `grade`、`standard_clause`、`reason`、`evidence`，资损另需 `loss_amount`、`currency`。监控异常使用 `monitoring_alert_outcome`，取值为 `false_positive` 或 `missed_alert`；漏报另提供 `inherited_business_grade`。没有标准正文、具体条款或事实证据时，该业务待定。其他业务按迁移状态判断规则覆盖范围；不得把未评估的适用维度伪装成已完成。
+
+直接定级对象示例：
+
+```json
+{
+  "business": "企业级",
+  "incident_category": "financial_loss",
+  "loss_amount": 12500,
+  "currency": "CNY",
+  "direct_assessment": {
+    "grade": "P2",
+    "standard_clause": "从 Cooper 原文摘录或准确概述的金额区间条款",
+    "reason": "说明金额为何命中该等级",
+    "evidence": ["经核实的资损事实和来源"]
+  }
+}
+```
 
 Router 的 `incident-grading.entrypoint` 是执行契约。处理定级请求时必须把归一化后的事故对象通过 stdin JSON 传给该命令，读取 stdout JSON 并按退出码处理 `computed` 与 `pending/blocked`；只阅读本 Skill 或政策文件不算执行定级。不得自行设置“维度已完整”标记来绕过 harness。
 
@@ -90,13 +113,14 @@ Router 的 `incident-grading.entrypoint` 是执行契约。处理定级请求时
 - 数据缺失、基线不稳定或政策条款无法核验：明确标记 `待定/待核验`，不以估算值补齐。
 - 模型输出必须引用 harness 返回的结构化字段，不得自行重新计算或改写时间端点。
 - 定级报告直接输出 CLI 返回的 `report_markdown`，不得跳过或自由改写。该字段由代码固定生成，必须包含政策要求的字段顺序和逐业务结果。按当前已获取信息可计算等级时，首行直接给出最高等级，并在每个业务方字段列出该业务等级；业务完整性状态另用简短说明表达。故障时长只展示分钟数，不展示分钟桶话术。影响指标名链接到本次使用的监控大盘。
+- 批量评测逐条输出完整 `report_markdown`，将预期、实际、阶段状态和差异原因追加在该条报告之后。评测等级与预期理由不作为定级输入。运行时使用 `--evidence-xlsx` 导出可核实的曲线窗口，无法导出时在对应字段说明缺口。
 - 定级完成后可提示继续进行定责、通报或复盘，但不得把这些能力隐式执行。
 
 ## 结构化结果到报告的映射
 
 harness 返回的 `grading_result.schema.json` 是唯一事实来源。报告渲染顺序固定为：最终定级、受影响业务方、影响指标、影响指标量级、故障时段、故障时长、下跌比例及同比日期、累计影响、不可用时长扣除、定级标准、故障数据源、计算依据和不确定性。
 
-“开始恢复”必须使用 harness 返回的候选分钟；谷底分钟和后续确认分钟只能作为计算依据，不能替换开始恢复时间。Excel 必须链接到真实生成且回读通过的文件。
+故障恢复使用 `fault_window.recovery_time`（谷底）。整体回升起点使用 `fault_window.recovery_start`，完全恢复使用 `fault_window.full_recovery`。若 `recovery.status` 为 `needs_attribution`，用 `recovery.phases` 展示候选与再次下跌证据。Excel 使用已确认的故障恢复时间作为统计终点，并链接到实际生成且回读通过的文件。
 
 ## 不允许的行为
 

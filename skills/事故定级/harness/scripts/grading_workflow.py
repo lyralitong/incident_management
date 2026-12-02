@@ -15,16 +15,19 @@ GRADE_ORDER = {f"P{i}": i for i in range(0, 10)}
 
 
 def compute_metric(metric: dict[str, Any]) -> dict[str, Any]:
-    required = ("metric_name", "value_field", "records", "core_grade", "drop_ratio", "duration_minutes")
+    required = ("metric_name", "value_field", "core_grade", "drop_ratio", "duration_minutes")
+    if "recovery" not in metric:
+        required += ("records",)
     missing = [key for key in required if key not in metric]
     if missing:
         return {"status": "pending", "metric_name": metric.get("metric_name"), "uncertainties": [f"缺少字段：{', '.join(missing)}"]}
     try:
-        recovery = detect_recovery_start(
-            metric["records"],
-            metric["value_field"],
-            start_index=int(metric.get("start_index", 0)),
-        )
+        recovery = metric.get("recovery")
+        if "recovery" not in metric:
+            recovery = detect_recovery_start(
+                metric["records"], metric["value_field"],
+                start_index=int(metric.get("start_index", 0)),
+            )
         l0s = calculate_l0s(
             core_grade=metric["core_grade"],
             drop_ratio=metric["drop_ratio"],
@@ -39,9 +42,11 @@ def compute_metric(metric: dict[str, Any]) -> dict[str, Any]:
     result = {
         "status": "computed" if recovery is not None and not policy_pending else "pending",
         "metric_name": metric["metric_name"],
+        "metric_id": metric.get("metric_id"),
+        "evidence_index": metric.get("evidence_index"),
         "core_grade": metric["core_grade"],
         "value_field": metric.get("value_field"),
-        "drop_ratio": str(metric.get("drop_ratio")),
+        "drop_ratio": str(metric["drop_ratio"]) if metric["drop_ratio"] is not None else None,
         "duration_minutes": metric.get("duration_minutes"),
         "policy_evaluation": metric.get("policy_evaluation"),
         "fault_window": metric.get("fault_window"),
@@ -100,23 +105,30 @@ def aggregate_business_results(
         }
 
     states = [item.get("status", "blocked") for item in business_results]
+    available_grades = [
+        item.get("final_grade") if item.get("status") == "computed" else item.get("highest_core_grade")
+        for item in business_results
+    ]
+    available_grades = [grade for grade in available_grades if grade in GRADE_ORDER]
     all_businesses_computed = all(
-        state == "computed" and item.get("final_grade") in GRADE_ORDER
-        for state, item in zip(states, business_results)
+        item.get("status") == "computed" and item.get("final_grade") in GRADE_ORDER
+        for item in business_results
     )
+    unresolved_businesses = [
+        item.get("business", "")
+        for item in business_results
+        if item.get("status") != "computed" or item.get("final_grade") not in GRADE_ORDER
+    ]
     if all_businesses_computed:
         status = "computed"
+    elif available_grades or "pending" in states:
+        status = "pending"
     elif any(state == "blocked" for state in states):
         status = "blocked"
     else:
         status = "pending"
 
-    final_grade = None
-    if all_businesses_computed:
-        final_grade = min(
-            (item["final_grade"] for item in business_results),
-            key=lambda grade: GRADE_ORDER[grade],
-        )
+    final_grade = min(available_grades, key=lambda grade: GRADE_ORDER[grade]) if available_grades else None
     highest_core_grade = min(
         (
             item["highest_core_grade"]
@@ -141,10 +153,19 @@ def aggregate_business_results(
         for index, item in enumerate(business_results)
         for reason in item.get("uncertainties", [])
     ]
+    grading_factors = [
+        {"business": item.get("business", ""), **factor}
+        for item in business_results
+        for factor in item.get("grading_factors", [])
+    ]
     if not all_businesses_computed:
-        uncertainties.append(
-            "case 最终等级仅在所有业务线分别完成评估后，取各业务线最终等级中的最高者"
-        )
+        if available_grades:
+            unresolved = "、".join(name or "未确认业务方" for name in unresolved_businesses)
+            uncertainties.append(
+                f"当前 case 定级基于已取得等级的业务方最高等级；以下业务方仍待定，结论为阶段性结果：{unresolved}"
+            )
+        else:
+            uncertainties.append("尚无业务方完成全部适用维度评估，case 最终等级待定")
 
     return {
         "status": status,
@@ -152,8 +173,11 @@ def aggregate_business_results(
         "highest_core_grade": highest_core_grade,
         "business_results": business_results,
         "metrics": metrics,
+        "grading_factors": grading_factors,
         "evidence": evidence,
         "policy_version": policy_version,
         "l0s": None,
         "uncertainties": uncertainties,
+        "unresolved_businesses": unresolved_businesses,
+        "final_grade_scope": "available_businesses" if available_grades and not all_businesses_computed else "all_businesses",
     }

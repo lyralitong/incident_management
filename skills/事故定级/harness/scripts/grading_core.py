@@ -10,6 +10,9 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable
 
+TREND_MINUTES = 5
+TREND_MIN_CHANGE = Decimal("0.03")
+
 
 class GradingInputError(ValueError):
     """Raised when a normalized grading input is not auditable."""
@@ -100,6 +103,75 @@ def detect_recovery_start(
             "rejected_candidates": rejected,
         }
     return None
+
+
+def detect_fault_recovery(
+    actual: dict[datetime, Decimal], baseline: dict[datetime, Decimal]
+) -> list[dict[str, Any]]:
+    """Confirm each valley with an overall rise and look for a renewed downward trend."""
+    times = sorted(actual)
+    values = [actual[time] for time in times]
+    expected = [baseline[time] for time in times]
+
+    def point(index: int) -> dict[str, str]:
+        return {"time": times[index].isoformat(), "value": str(values[index]),
+                "baseline_value": str(baseline[times[index]])}
+
+    def find_trend(start: int, direction: int) -> int | None:
+        for i in range(start, len(times) - TREND_MINUTES + 1):
+            observed = values[i:i + TREND_MINUTES]
+            reference = expected[i:i + TREND_MINUTES]
+            first, last = observed[:2], observed[-2:]
+            if min(direction * value for value in last) <= max(direction * value for value in first):
+                continue
+            change = direction * (sum(last) - sum(first))
+            if change < sum(first) * TREND_MIN_CHANGE:
+                continue
+            if sum(direction * (b - a) >= 0 for a, b in zip(observed, observed[1:])) < 3:
+                continue
+            reference_first, reference_last = sum(reference[:2]), sum(reference[-2:])
+            if not reference_first or not reference_last:
+                continue
+            if direction * (sum(last) * reference_first - sum(first) * reference_last) <= 0:
+                continue
+            if direction < 0 and sum(last) >= reference_last:
+                continue
+            return i
+        return None
+
+    phases = []
+    start = 0
+    decline_evidence = []
+    while start < len(times):
+        rise_window = find_trend(start, 1)
+        # Include the middle minute of the confirming window in the trough search.
+        valley_end = len(times) if rise_window is None else rise_window + TREND_MINUTES // 2 + 1
+        valley = min(range(start, valley_end), key=lambda i: (values[i], -i))
+        rise = None
+        confirmation = []
+        next_decline = None
+        if rise_window is not None:
+            rise_end = rise_window + TREND_MINUTES
+            rise = next(i for i in range(max(valley, rise_window) + 1, rise_end) if values[i] > values[i - 1])
+            confirmation = [point(i) for i in range(rise_window, rise_end)]
+            next_decline = find_trend(rise_end - 2, -1)
+        phases.append({
+            "start": point(start),
+            "decline_confirmation": decline_evidence[-1] if decline_evidence else None,
+            "decline_evidence": decline_evidence,
+            "valley_time": times[valley].isoformat(),
+            "valley_value": str(values[valley]),
+            "valley_baseline_value": str(baseline[times[valley]]),
+            "candidate_time": times[rise].isoformat() if rise is not None else None,
+            "candidate_value": str(values[rise]) if rise is not None else None,
+            "candidate_baseline_value": str(baseline[times[rise]]) if rise is not None else None,
+            "confirmation": confirmation,
+        })
+        if next_decline is None:
+            break
+        start = next(i for i in range(next_decline + 1, next_decline + TREND_MINUTES) if values[i] < values[i - 1])
+        decline_evidence = [point(i) for i in range(next_decline, next_decline + TREND_MINUTES)]
+    return phases
 
 
 def calculate_l0s(

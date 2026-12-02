@@ -41,6 +41,15 @@ class EvidenceExportTests(unittest.TestCase):
         self.assertEqual(result["drop_ratio"], .5)
         self.assertEqual(result["daily_impact_ratio"], .011)
 
+    def test_explicit_valley_takes_precedence_over_first_rise(self):
+        payload = fixture()
+        payload["fault_recovery_time"] = payload["recovery_start"]
+        payload["recovery_start"] = (timestamp(payload["recovery_start"]) + timedelta(minutes=1)).isoformat()
+        result = prepare(payload)["summary"]
+        self.assertEqual(result["fault_recovery_time"], payload["fault_recovery_time"])
+        self.assertEqual(result["fault_minute_points"], 11)
+        self.assertEqual(result["B"], 11000)
+
     def test_zero_is_data_and_field_priority_is_respected(self):
         payload = fixture()
         for records in (payload["incident_records"], payload["baseline_records"]):

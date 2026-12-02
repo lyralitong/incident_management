@@ -8,31 +8,43 @@ import json
 import sys
 from pathlib import Path
 
-from incident_grading_adapter import AdapterError, grade_normalized_case
+from incident_grading_adapter import POLICY_VERSION, AdapterError, grade_normalized_case
 from report_renderer import render_incident_grading_report, validate_incident_grading_report
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="调用 Cooper 与 observe-cn 执行事故定级")
     parser.add_argument("case_file", nargs="?", help="JSON 输入文件，省略时从 stdin 读取")
+    parser.add_argument("--evidence-xlsx", type=Path, help="将可确认的曲线窗口导出并回读为一个 Excel 文件")
     args = parser.parse_args()
+    evidence_payloads = [] if args.evidence_xlsx else None
     try:
         raw = Path(args.case_file).read_text(encoding="utf-8") if args.case_file else sys.stdin.read()
         case = json.loads(raw)
         if not isinstance(case, dict):
             raise ValueError("输入 JSON 顶层必须是对象")
-        result = grade_normalized_case(case)
+        result = grade_normalized_case(case, evidence_payloads=evidence_payloads)
     except (OSError, json.JSONDecodeError, ValueError, AdapterError) as exc:
         result = {
             "status": "blocked",
             "final_grade": None,
             "metrics": [],
             "evidence": [],
-            "policy_version": "2026-11-12",
+            "policy_version": POLICY_VERSION,
             "uncertainties": [str(exc)],
         }
+    if evidence_payloads:
+        try:
+            from export_incident_evidence import export_payloads
+
+            exported = export_payloads(evidence_payloads, args.evidence_xlsx)
+            result["evidence_file"] = exported["output"]
+            result["evidence_metrics"] = exported["metrics"]
+        except (ImportError, ValueError, TypeError, KeyError, OSError) as exc:
+            result["uncertainties"].append(f"Excel 证据导出失败：{exc}")
     result["report_markdown"] = render_incident_grading_report(result)
-    validate_incident_grading_report(result["report_markdown"], len(result.get("business_results", [])) or 1)
+    blocks = sum(max(1, len(business.get("metrics", []))) for business in result.get("business_results", []))
+    validate_incident_grading_report(result["report_markdown"], blocks or 1)
     print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
     return 0 if result.get("status") == "computed" else 2
 
