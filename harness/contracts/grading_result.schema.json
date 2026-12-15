@@ -4,8 +4,10 @@
   "type": "object",
   "required": ["status", "final_grade", "metrics", "evidence", "policy_version"],
   "properties": {
-    "status": {"enum": ["computed", "pending", "blocked"]},
+    "status": {"enum": ["computed", "pending", "blocked", "skipped"], "description": "computed 表示存在可报告等级，skipped 表示输入中的业务均按口径跳过"},
     "final_grade": {"type": ["string", "null"]},
+    "final_grade_scope": {"enum": ["available_businesses", "all_businesses", "skipped"]},
+    "unresolved_businesses": {"type": "array", "items": {"type": "string"}},
     "highest_core_grade": {"type": ["string", "null"]},
     "business_results": {
       "type": "array",
@@ -14,12 +16,14 @@
         "required": ["business", "status", "final_grade", "highest_core_grade", "metrics", "evidence", "uncertainties"],
         "properties": {
           "business": {"type": "string"},
-          "status": {"enum": ["computed", "pending", "blocked"]},
+          "status": {"enum": ["computed", "pending", "blocked", "skipped"]},
+          "skip_reason": {"type": "string", "minLength": 1},
           "final_grade": {"type": ["string", "null"]},
           "highest_core_grade": {"type": ["string", "null"]},
           "metrics": {"type": "array", "items": {"type": "object"}},
           "evidence": {"type": "array", "items": {"type": "object"}},
-          "uncertainties": {"type": "array", "items": {"type": "string"}}
+          "uncertainties": {"type": "array", "items": {"type": "string"}},
+          "unassessed_dimensions": {"type": "array", "items": {"type": "string"}}
         },
         "additionalProperties": true
       }
@@ -28,6 +32,7 @@
     "evidence": {"type": "array", "items": {"type": "object"}},
     "policy_version": {"type": "string", "minLength": 1},
     "report_markdown": {"type": "string", "minLength": 1},
+    "report_html_file": {"type": "string", "minLength": 1},
     "l0s": {"type": ["object", "null"]},
     "uncertainties": {"type": "array", "items": {"type": "string"}}
   },

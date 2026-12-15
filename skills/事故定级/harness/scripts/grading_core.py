@@ -37,14 +37,19 @@ def _time(record: dict[str, Any]) -> datetime:
     return datetime.fromisoformat(raw.replace("Z", "+00:00"))
 
 
-def fault_minute_points(start: datetime, end: datetime) -> int:
-    """Return the inclusive number of minute buckets between two endpoints."""
+def fault_elapsed_minutes(start: datetime, end: datetime) -> int:
+    """Return the elapsed time between minute-aligned endpoints."""
     if start.second or start.microsecond or end.second or end.microsecond:
         raise GradingInputError("故障端点必须按整分钟对齐")
     seconds = (end.replace(second=0, microsecond=0) - start.replace(second=0, microsecond=0)).total_seconds()
     if seconds < 0 or seconds % 60:
         raise GradingInputError("故障端点必须按分钟对齐且开始时间不晚于结束时间")
-    return int(seconds // 60) + 1
+    return int(seconds // 60)
+
+
+def fault_minute_points(start: datetime, end: datetime) -> int:
+    """Count minute samples after the start boundary through the end."""
+    return fault_elapsed_minutes(start, end)
 
 
 def detect_recovery_start(
@@ -108,19 +113,48 @@ def detect_recovery_start(
 def detect_fault_recovery(
     actual: dict[datetime, Decimal], baseline: dict[datetime, Decimal]
 ) -> list[dict[str, Any]]:
-    """Confirm each valley with an overall rise and look for a renewed downward trend."""
+    """Confirm recovery turns, including a deeper single-minute relapse."""
     times = sorted(actual)
     values = [actual[time] for time in times]
     expected = [baseline[time] for time in times]
+    ratios = [value / normal if normal > 0 else None for value, normal in zip(values, expected)]
 
     def point(index: int) -> dict[str, str]:
         return {"time": times[index].isoformat(), "value": str(values[index]),
                 "baseline_value": str(baseline[times[index]])}
 
+    def make_phase(
+        start: int, valley: int, lowest: int, rise: int | None,
+        confirmation: list[dict[str, str]], decline: list[dict[str, str]],
+    ) -> dict[str, Any]:
+        return {
+            "start": point(start),
+            "decline_confirmation": decline[-1] if decline else None,
+            "decline_evidence": decline,
+            "lowest_point": point(lowest),
+            "valley_time": times[valley].isoformat(),
+            "valley_value": str(values[valley]),
+            "valley_baseline_value": str(expected[valley]),
+            "candidate_time": times[rise].isoformat() if rise is not None else None,
+            "candidate_value": str(values[rise]) if rise is not None else None,
+            "candidate_baseline_value": str(expected[rise]) if rise is not None else None,
+            "confirmation": confirmation,
+        }
+
     def find_trend(start: int, direction: int) -> int | None:
         for i in range(start, len(times) - TREND_MINUTES + 1):
             observed = values[i:i + TREND_MINUTES]
             reference = expected[i:i + TREND_MINUTES]
+            # A rapid return to normal can overshoot and settle without a
+            # monotonically increasing window.
+            if (
+                direction > 0
+                and observed[0] < reference[0] * Decimal("0.9")
+                and observed[1] > observed[0]
+                and observed[1] >= reference[1] * Decimal("0.95")
+                and all(value >= normal * Decimal("0.9") for value, normal in zip(observed[1:], reference[1:]))
+            ):
+                return i
             first, last = observed[:2], observed[-2:]
             if min(direction * value for value in last) <= max(direction * value for value in first):
                 continue
@@ -146,32 +180,64 @@ def detect_fault_recovery(
         rise_window = find_trend(start, 1)
         # Include the middle minute of the confirming window in the trough search.
         valley_end = len(times) if rise_window is None else rise_window + TREND_MINUTES // 2 + 1
-        valley = min(range(start, valley_end), key=lambda i: (values[i], -i))
+        lowest = min(range(start, valley_end), key=lambda i: (values[i], -i))
+        valley = lowest
         rise = None
         confirmation = []
         next_decline = None
         if rise_window is not None:
             rise_end = rise_window + TREND_MINUTES
-            rise = next(i for i in range(max(valley, rise_window) + 1, rise_end) if values[i] > values[i - 1])
+            # A short bounce after the lowest point can lead to another low
+            # before the same phase starts to rise. Prefer the lowest subsequent
+            # dip that is not undercut by the confirming rise.
+            if not values[lowest] < values[lowest + 1] < values[lowest + 2]:
+                later_dips = [i for i in range(lowest + 1, valley_end) if values[i] < values[i - 1]]
+                if later_dips:
+                    later_low = min(later_dips, key=lambda i: (values[i], -i))
+                    if min(values[later_low:rise_end]) == values[later_low]:
+                        valley = max(i for i in range(later_low, valley_end) if values[i] == values[later_low])
+            rise = next(i for i in range(valley + 1, rise_end) if values[i] > values[valley])
             confirmation = [point(i) for i in range(rise_window, rise_end)]
             next_decline = find_trend(rise_end - 2, -1)
-        phases.append({
-            "start": point(start),
-            "decline_confirmation": decline_evidence[-1] if decline_evidence else None,
-            "decline_evidence": decline_evidence,
-            "valley_time": times[valley].isoformat(),
-            "valley_value": str(values[valley]),
-            "valley_baseline_value": str(baseline[times[valley]]),
-            "candidate_time": times[rise].isoformat() if rise is not None else None,
-            "candidate_value": str(values[rise]) if rise is not None else None,
-            "candidate_baseline_value": str(baseline[times[rise]]) if rise is not None else None,
-            "confirmation": confirmation,
-        })
+        phases.append(make_phase(start, valley, lowest, rise, confirmation, decline_evidence))
+        next_start = len(times) if next_decline is None else next(
+            i for i in range(next_decline + 1, next_decline + TREND_MINUTES) if values[i] < values[i - 1]
+        )
+        if rise is not None:
+            # A one-minute relapse can be worse against its own baseline even
+            # when its actual volume is higher than the earlier trough.
+            for dip in range(rise + 1, min(next_start, len(times) - TREND_MINUTES + 1)):
+                earlier_ratio, prior_ratio, dip_ratio = ratios[valley], ratios[dip - 1], ratios[dip]
+                if (
+                    earlier_ratio is None or prior_ratio is None or dip_ratio is None
+                    or values[dip] >= values[dip - 1] or dip_ratio >= min(earlier_ratio, prior_ratio)
+                ):
+                    continue
+                after = range(dip + 1, dip + TREND_MINUTES)
+                if not all(
+                    values[i] > values[dip] and ratios[i] is not None and ratios[i] > dip_ratio for i in after
+                ):
+                    continue
+                phase = make_phase(
+                    dip - 1, dip, dip, dip + 1, [point(i) for i in after], [point(dip - 1), point(dip)],
+                )
+                phase.update(turning_point_basis="deeper_minute_dip", previous_valley=point(valley))
+                phases.append(phase)
+                valley = dip
         if next_decline is None:
             break
-        start = next(i for i in range(next_decline + 1, next_decline + TREND_MINUTES) if values[i] < values[i - 1])
+        start = next_start
         decline_evidence = [point(i) for i in range(next_decline, next_decline + TREND_MINUTES)]
     return phases
+
+
+def phases_before_recovery(
+    phases: list[dict[str, Any]], full_recovery: datetime | None
+) -> list[dict[str, Any]]:
+    """Keep turning points through the first sustained return to normal."""
+    if full_recovery is None:
+        return phases
+    return [phase for phase in phases if datetime.fromisoformat(phase["valley_time"]) < full_recovery]
 
 
 def calculate_l0s(

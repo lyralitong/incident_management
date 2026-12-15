@@ -61,6 +61,15 @@ def read_cases(workbook, count, overrides):
             end = time_text(ends_by.get(business))
             item = {"business": business, "incident_time": ref, "end_time": end,
                     "impact_metrics": [m.strip() for m in re.split(r"[、,，]", metric) if m.strip() not in {"", "无", "未知"}]}
+            if len(businesses) == 1 and ref:
+                action = re.search(
+                    r"止损(?:动作(?:时间)?|时间)\s*[：:是为]?\s*"
+                    r"(?:(\d{4}[-/]\d{2}[-/]\d{2})\s+)?(\d{2}:\d{2}(?::\d{2})?)",
+                    text(request),
+                )
+                if action:
+                    action_date = action.group(1) or ref[:10]
+                    item["mitigation_time"] = time_text(f"{action_date} {action.group(2)}")
             preferred = baseline_by.get(business)
             if preferred and preferred not in {"无", "未知"}:
                 item["baseline_date"] = re.sub(r"-(\d)(?=-| |$)", r"-0\1", preferred.replace("/", "-"))
@@ -105,7 +114,8 @@ def atomic_write(path, content):
 
 
 def blocks(result):
-    return sum(max(1, len(item.get("metrics", []))) for item in result.get("business_results", [])) or 1
+    businesses = result.get("business_results") or [{}]
+    return sum(max(1, len(item.get("metrics", []))) for item in businesses if item.get("status") != "skipped")
 
 
 def evaluate(record, workdir, rerun=False):
@@ -116,7 +126,9 @@ def evaluate(record, workdir, rerun=False):
         if previous["input"] != record["input"]:
             raise ValueError(f"{case_id} 的输入已变化，请使用新的运行目录")
         if not rerun:
-            validate_incident_grading_report(previous["actual"]["report_markdown"], blocks(previous["actual"]))
+            actual = previous["actual"]
+            actual["report_markdown"] = render_incident_grading_report(actual)
+            validate_incident_grading_report(actual["report_markdown"], blocks(actual))
             return previous
         previous_path = workdir / f"{case_id}.initial.json"
         if not previous_path.exists():
@@ -160,18 +172,28 @@ def evaluate(record, workdir, rerun=False):
     atomic_write(path, json.dumps(combined, ensure_ascii=False, default=str, indent=2))
     atomic_write(state_path, json.dumps({"status": "succeeded" if result.get("policy_version") else "failed",
                                         "grading_status": result["status"], "attempts": attempts}, ensure_ascii=False))
-    print(f"{case_id} {result['status']} {result.get('final_grade') or '待定'}", flush=True)
+    print(f"{case_id} {result['status']} {reported_grade(result)}", flush=True)
     return combined
+
+
+def reported_grade(result):
+    if result["status"] == "skipped":
+        return "已跳过"
+    return result.get("final_grade") or "待定"
 
 
 def comparison(record):
     expected = record["expected"]["grade"]
     actual = record["actual"]
+    if actual["status"] == "skipped":
+        return "按定级口径跳过本次等级对照"
     reported = actual.get("final_grade")
     if expected in {"无法判断", "待定"} and reported is None:
         return "待定方向一致"
     if expected == reported:
-        return "等级一致" if actual["status"] == "computed" else "阶段等级一致，最终等级待定"
+        if actual.get("final_grade_scope") == "available_businesses" or actual["status"] != "computed":
+            return "按现有证据等级一致，覆盖范围有限"
+        return "等级一致"
     return "等级不一致" if reported else "未复现预期等级"
 
 
@@ -181,8 +203,8 @@ def publish(records, file_stem, analysis):
     lines = [f"# 故障定级评测前 {len(records)} 条执行结果", "",
              "按工作簿顺序回放。每条正文保留定级 CLI 的完整字段和顺序，评测对照单独附在报告后。",
              "业务参考时间、影响指标及观察结束时间取评测集结构化字段及显式输入补充。"
-             "工作簿的基线日期作为偏好，按当前基线择优规则执行。"
-             "评测等级和期望理由仅用于对照。阶段等级与最终定级分开核验。", ""]
+             "工作簿的基线日期保留用于对照，回放按当前基线择优规则执行。"
+             "评测等级和期望理由仅用于对照。等级与证据覆盖范围分开核验。", ""]
     for i, record in enumerate(records, 1):
         actual, expected = record["actual"], record["expected"]
         label = comparison(record)
@@ -191,7 +213,7 @@ def publish(records, file_stem, analysis):
         lines.extend([f"## {i:02d} · {record['case_id']}", "", actual["report_markdown"], "",
                       "### 评测对照", "",
                       f"- 工作簿第 {record['source_row']} 行。预期等级 **{expected['grade']}**，"
-                      f"本次报告等级 **{actual.get('final_grade') or '待定'}**，运行状态 `{actual['status']}`。**{label}**。",
+                      f"本次报告等级 **{reported_grade(actual)}**，运行状态 `{actual['status']}`。**{label}**。",
                       f"- 预期依据：{' '.join(text(expected['reason']).splitlines())}",
                       f"- 差异分析：{analysis[record['case_id']]}", "", "---", ""])
     output = file_stem.with_suffix(".md")

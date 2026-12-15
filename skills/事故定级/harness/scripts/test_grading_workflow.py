@@ -26,10 +26,30 @@ class GradingWorkflowTests(unittest.TestCase):
             ],
             "test-policy",
         )
-        self.assertEqual(result["status"], "pending")
+        self.assertEqual(result["status"], "computed")
         self.assertEqual(result["final_grade"], "P3")
         self.assertEqual(result["final_grade_scope"], "available_businesses")
+        self.assertEqual(result["unresolved_businesses"], ["网约车"])
         self.assertIn("网约车：基线待定", result["uncertainties"])
+
+    def test_skipped_business_does_not_contribute_grades_or_limit_scope(self):
+        skipped = {
+            "business": "Fintech", "status": "skipped", "final_grade": "P0",
+            "highest_core_grade": "P0", "metrics": [{"metric_name": "下单量"}],
+            "evidence": [{"source": "fixture"}], "uncertainties": ["指标待确认"],
+            "grading_factors": [{"category": "core_metric"}],
+        }
+        assessed = {"business": "企业级", "status": "computed", "final_grade": "P3", "highest_core_grade": "P3"}
+        result = aggregate_business_results([skipped, assessed], "test-policy")
+        self.assertEqual(result["business_results"], [skipped, assessed])
+        self.assertEqual(result["final_grade"], "P3")
+        self.assertEqual(result["highest_core_grade"], "P3")
+        self.assertEqual(result["final_grade_scope"], "all_businesses")
+        self.assertEqual(result["unresolved_businesses"], [])
+        self.assertEqual(result["metrics"], [])
+        self.assertEqual(result["evidence"], [])
+        self.assertEqual(result["grading_factors"], [])
+        self.assertEqual(result["uncertainties"], [])
 
     def test_case_keeps_pending_attribution_when_another_business_is_blocked(self):
         result = aggregate_business_results(
@@ -43,6 +63,22 @@ class GradingWorkflowTests(unittest.TestCase):
         self.assertIsNone(result["final_grade"])
         self.assertIn("花小猪：再次下跌待确认", result["uncertainties"])
         self.assertIn("代驾：监控无数据", result["uncertainties"])
+
+    def test_a_blocked_metric_does_not_clear_a_verified_grade(self):
+        result = compute_result(
+            {},
+            [
+                {
+                    "metric_name": "完单量", "value_field": "num", "core_grade": "P3",
+                    "drop_ratio": 0.2, "duration_minutes": 8, "recovery": {"status": "confirmed"},
+                },
+                {"metric_name": "呼叫量", "status": "blocked", "uncertainties": ["监控无数据"]},
+            ],
+            "test-policy",
+        )
+        self.assertEqual(result["status"], "computed")
+        self.assertEqual(result["final_grade"], "P3")
+        self.assertEqual(result["uncertainties"], ["监控无数据"])
 
     def test_result_envelope_is_stable_and_uses_highest_grade(self):
         records = [

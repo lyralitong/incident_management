@@ -18,6 +18,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 TZ = ZoneInfo("Asia/Shanghai")
 MINUTE = timedelta(minutes=1)
 FIELDS = ("order_cnt", "num", "y")
+VERIFIED_FIELDS = ("verified_metric_values", "verified_comparison")
 
 
 def timestamp(value):
@@ -66,8 +67,8 @@ def prepare(payload):
     start = timestamp(payload["incident_start"])
     legacy_window = "fault_recovery_time" not in payload
     recovery = timestamp(payload["recovery_start"] if legacy_window else payload["fault_recovery_time"])
-    if recovery < start:
-        raise ValueError("故障恢复时间早于开始下跌时间")
+    if recovery <= start:
+        raise ValueError("故障结束时间必须晚于故障开始时间")
     baseline_date = date.fromisoformat(payload["baseline_date"])
     reference_date = date.fromisoformat(payload.get("reference_date", start.date().isoformat()))
     if baseline_date >= reference_date:
@@ -75,6 +76,11 @@ def prepare(payload):
     shift = timedelta(days=(baseline_date - reference_date).days)
     fault_start = start.replace(second=0, microsecond=0)
     fault_end = recovery.replace(second=0, microsecond=0)
+    first_affected = fault_start + MINUTE
+    if payload.get("first_affected_minute") and timestamp(payload["first_affected_minute"]) != first_affected:
+        raise ValueError("首个受损分钟必须是故障开始后的下一分钟")
+    if payload.get("window_start_inclusive", False) is not False:
+        raise ValueError("故障窗口必须排除开始分钟")
     window_start = fault_start - 10 * MINUTE
     window_end = fault_end + 10 * MINUTE
     actual, actual_field = minute_series(
@@ -87,7 +93,7 @@ def prepare(payload):
     t = window_start
     while t <= window_end:
         b, a = baseline.get(t + shift), actual.get(t)
-        rows.append((t, t + shift, b, a, fault_start <= t <= fault_end))
+        rows.append((t, t + shift, b, a, fault_start < t <= fault_end))
         t += MINUTE
     fault_rows = [r for r in rows if r[4]]
     fault_missing = sum(r[2] is None or r[3] is None for r in fault_rows)
@@ -110,12 +116,15 @@ def prepare(payload):
         "business": payload["business"],
         "metric": payload["metric_name"],
         "incident_start": start.isoformat(),
+        "first_affected_minute": first_affected.isoformat(),
+        "window_start_inclusive": False,
         **({"recovery_start": recovery.isoformat()} if legacy_window else {"fault_recovery_time": recovery.isoformat()}),
         "reference_date": reference_date.isoformat(),
         "baseline_date": baseline_date.isoformat(),
         "window_start": window_start.isoformat(),
         "window_end": window_end.isoformat(),
         "minute_rows": len(rows),
+        "fault_duration_minutes": (fault_end - fault_start) / MINUTE,
         "fault_minute_points": len(fault_rows),
         "missing_cells": missing_cells,
         "fault_missing_minutes": fault_missing,
@@ -126,6 +135,26 @@ def prepare(payload):
         "incident_value_field": actual_field,
         "baseline_value_field": baseline_field,
     }
+    for field in (
+        "curve_valley", "mitigation_time", "fault_end_basis",
+        "first_rising_minute", "start_status", "end_status",
+    ):
+        if payload.get(field) is not None:
+            summary[field] = payload[field]
+    grade_day = payload.get("grading_day_total")
+    if grade_day is not None:
+        grade_day_total = numeric(Decimal(str(grade_day["value"])))
+        if grade_day_total <= 0:
+            raise ValueError("定级用事故日全天总量必须大于零")
+        summary.update(
+            grading_day_date=date.fromisoformat(grade_day["date"]).isoformat(),
+            grading_day_total=grade_day_total,
+            grading_day_value_field=grade_day["value_field"],
+            grading_daily_impact_ratio=impact / grade_day_total if impact is not None else None,
+        )
+    for field in VERIFIED_FIELDS:
+        if payload.get(field):
+            summary[field] = payload[field]
     return {"payload": payload, "start": start, "recovery": recovery,
             "baseline_date": baseline_date, "rows": rows, "summary": summary}
 
@@ -144,6 +173,12 @@ def style_headers(sheet, count):
             cell.font = Font(name="Arial", bold=True)
             cell.fill = PatternFill("solid", fgColor="E7EDF5")
             cell.alignment = Alignment(horizontal="center")
+
+
+def verified_provenance_rows(summary):
+    for field in VERIFIED_FIELDS:
+        for number, entry in enumerate(summary.get(field, []), 1):
+            yield f"{field}[{number}]", json.dumps(entry, ensure_ascii=False)
 
 
 def write_item(book, item, index):
@@ -188,16 +223,19 @@ def write_item(book, item, index):
 
     info = book["计算依据"]
     for key, value in {
-        **summary, "unit": payload["unit"], "metric_id": payload["metric_id"],
+        **{key: value for key, value in summary.items() if key not in VERIFIED_FIELDS},
+        **dict(verified_provenance_rows(summary)),
+        "unit": payload["unit"], "metric_id": payload["metric_id"],
         "source": payload["source"], "standard_url": payload["standard_url"],
         "filters": json.dumps(payload.get("filters", {}), ensure_ascii=False),
         "timezone": "Asia/Shanghai", "source_granularity": "MINUTE",
-        "window_rule": "故障起止分钟均包含；前后各10分钟不计入A、B、I",
+        "window_rule": "A、B、I 取 (故障开始, 故障结束]；故障开始和前后缓冲分钟仅取证",
+        "duration_rule": "故障时长 = 故障结束 − 故障开始 = 纳入统计的分钟样本数",
     }.items():
         append_row(info, [index, payload["metric_name"], key,
                           value if value is not None else "无法计算/数据缺失"])
-        if key in ("drop_ratio", "daily_impact_ratio") and value is not None:
-            info.cell(info.max_row, 4).number_format = "0.00%"
+        if key in ("drop_ratio", "daily_impact_ratio", "grading_daily_impact_ratio") and value is not None:
+            info.cell(info.max_row, 4).number_format = "0.00000%" if key == "grading_daily_impact_ratio" else "0.00%"
     return sheet.title
 
 
@@ -238,9 +276,15 @@ def export_payloads(payloads, output):
                 for index, (name, item) in enumerate(zip(names, items), 1):
                     if check[name].max_row != len(item["rows"]) + 2:
                         raise ValueError(f"Excel 回读行数不符：{name}")
-                    for field in ("A", "B", "I", "C"):
-                        expected = item["summary"][field]
+                    for field in (
+                        "A", "B", "I", "C", "fault_duration_minutes", "fault_minute_points",
+                        "grading_day_total", "grading_daily_impact_ratio",
+                    ):
+                        expected = item["summary"].get(field)
                         if expected is not None and not math.isclose(formulas[(index, field)], expected, rel_tol=1e-12):
+                            raise ValueError(f"Excel 回读 {field} 不符：{name}")
+                    for field, expected in verified_provenance_rows(item["summary"]):
+                        if formulas.get((index, field)) != expected:
                             raise ValueError(f"Excel 回读 {field} 不符：{name}")
             finally:
                 check.close()

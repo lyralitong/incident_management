@@ -25,11 +25,11 @@ routes:
       input: json_stdin_or_case_file
       output: json_stdout
       exit_code_meaning:
-        0: computed
+        0: computed_or_skipped
         2: pending_or_blocked
     required_inputs: [incident_time, timezone]
     required_one_of: [[business], [businesses]]
-    optional_inputs: [impact_metrics, mitigation_time, recovery_time, baseline_date]
+    optional_inputs: [impact_metrics, mitigation_time, end_time, recovery_time, baseline_date, confirmed_fault_recovery, metric_value_fields, metric_baseline_dates, verified_metric_values]
     output_contract: harness/contracts/grading_result.schema.json
     side_effects: [create_local_evidence_file]
   - id: incident-attribution

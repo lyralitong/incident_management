@@ -19,8 +19,11 @@
         "properties": {
           "business": {"type": "string", "minLength": 1},
           "impact_metrics": {"type": "array", "items": {"type": "string"}},
+          "metric_value_fields": {"$ref": "#/$defs/metricValueFields"},
+          "metric_baseline_dates": {"$ref": "#/$defs/metricBaselineDates"},
+          "verified_metric_values": {"$ref": "#/$defs/verifiedMetricValues"},
           "incident_time": {"type": "string", "minLength": 1},
-          "mitigation_time": {"type": "string"},
+          "mitigation_time": {"type": "string", "description": "用户提供的实际止损动作时间"},
           "end_time": {"type": "string"},
           "recovery_time": {"type": "string"},
           "confirmed_fault_recovery": {"$ref": "#/$defs/confirmedFaultRecovery"},
@@ -34,16 +37,40 @@
       }
     },
     "incident_time": {"type": "string", "minLength": 1},
+    "mitigation_time": {"type": "string", "description": "用户提供的共享止损动作时间，可按业务方覆盖"},
     "timezone": {"const": "Asia/Shanghai"},
     "impact_metrics": {"type": "array", "items": {"type": "string"}},
+    "metric_value_fields": {"$ref": "#/$defs/metricValueFields"},
+    "metric_baseline_dates": {"$ref": "#/$defs/metricBaselineDates"},
+    "verified_metric_values": {"$ref": "#/$defs/verifiedMetricValues"},
     "confirmed_fault_recovery": {"$ref": "#/$defs/confirmedFaultRecovery"},
     "source": {"enum": ["user", "system", "document", "mixed"]}
   },
   "additionalProperties": true,
   "$defs": {
+    "metricBaselineDates": {
+      "type": "object",
+      "description": "用户明确指定的逐指标同比日期，键为指标 ID",
+      "additionalProperties": {"type": "string", "format": "date"}
+    },
+    "metricValueFields": {
+      "type": "object",
+      "description": "用户明确确认的监控原始数值字段，键为指标 ID",
+      "additionalProperties": {"type": "string", "minLength": 1}
+    },
+    "verifiedMetricValues": {
+      "type": "object",
+      "description": "用户已核实的实际或同比分钟值，外层键为指标 ID，内层键为原始样本时间（事故日期或同比日期）",
+      "additionalProperties": {
+        "type": "object",
+        "minProperties": 1,
+        "propertyNames": {"pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"},
+        "additionalProperties": {"type": "number", "minimum": 0}
+      }
+    },
     "confirmedFaultRecovery": {
       "type": "object",
-      "description": "人工核实后采用的谷底时间，键为大盘指标 ID",
+      "description": "人工核实后采用的回升转折分钟，键为大盘指标 ID",
       "additionalProperties": {"type": "string", "minLength": 1}
     }
   }

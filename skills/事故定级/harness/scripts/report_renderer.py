@@ -1,15 +1,33 @@
-"""Render grading results in the mandatory user-facing report format."""
+"""Render the four required sections from the structured grading result."""
 
 from __future__ import annotations
 
-from datetime import datetime
+import json
+from datetime import date, datetime
+from html import escape
 from typing import Any
 
-REPORT_FIELDS = (
-    "受影响业务方：", "影响指标：", "影响指标量级：", "故障时段：", "故障时长：",
+from grading_workflow import GRADE_ORDER
+
+REPORT_TITLE = "## 事故定级报告（智能体计算结果，供参考，最终以评审裁定为准）"
+GRADE_SECTION = "### 一、总的事故定级"
+IMPACT_SECTION = "### 二、事故的影响"
+REVIEW_SECTION = "### 三、待人工确认内容"
+BASIS_SECTION = "### 四、计算依据"
+REPORT_SECTIONS = (GRADE_SECTION, IMPACT_SECTION, REVIEW_SECTION, BASIS_SECTION)
+IMPACT_FIELDS = (
+    "受影响业务方：", "影响指标量级：", "故障时段：", "故障时长：",
     "事故时段影响指标下跌比例：", "事故时段影响指标量占基线日总量比例：",
     "不可用时长扣除：", "定级标准：", "故障数据源：",
 )
+BASIS_FIELDS = ("核算对象：", "基线选择：", "故障开始：", "故障结束：", "故障数据源：")
+DIRECT_CATEGORIES = {
+    "data": "数据故障", "financial_loss": "资损故障",
+    "monitoring_alert": "监控报警异常", "core_function": "核心功能故障",
+}
+REVIEW_PREFIX = '<strong style="color: #C00000;">'
+END_BASIS_LABELS = {"mitigation_time": "止损动作", "curve_valley": "回升转折点"}
+BASELINE_OFFSETS = {1: "前一天", 7: "前一周", 14: "前两周", 21: "前三周"}
 
 
 def _deduction(metric: dict[str, Any]) -> str:
@@ -25,209 +43,399 @@ def _deduction(metric: dict[str, Any]) -> str:
 
 def _format_time(value: Any) -> str:
     if not value:
-        return "未检出"
-    parsed = datetime.fromisoformat(str(value))
-    return parsed.strftime("%Y-%m-%d %H:%M:%S")
+        return "待定"
+    return datetime.fromisoformat(str(value)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _link(label: str, url: str | None) -> str:
+    if not url:
+        return label
+    target = f"<{url}>" if any(char.isspace() or char in "()" for char in url) else url
+    return f"[{label}]({target})"
+
+
+def _percentage(value: Any) -> str:
+    return f"{float(value):.2%}" if value is not None else "待定"
+
+
+def _business_grade(result: dict[str, Any]) -> str | None:
+    return result.get("final_grade") or result.get("highest_core_grade") or min(
+        (item["core_grade"] for item in result.get("metrics", []) if item.get("core_grade") in GRADE_ORDER),
+        key=GRADE_ORDER.__getitem__,
+        default=None,
+    )
+
+
+def _metric_source(
+    result: dict[str, Any], metric: dict[str, Any], evidence: list[dict[str, Any]],
+) -> tuple[str, str, str, dict[str, Any]]:
+    metric_id = metric.get("metric_id")
+    policy = metric.get("policy_evaluation") or {}
+    standard_url = policy.get("standard_url")
+    matches = [item for item in evidence if metric_id and item.get("metric") == metric_id]
+    value_field = metric.get("value_field")
+    source = next((item for item in matches if value_field and item.get("value_field") == value_field),
+                  matches[0] if matches else {})
+    if not source and standard_url:
+        source = next((item for item in evidence if item.get("standard_url") == standard_url and not item.get("metric")), {})
+    standard_url = standard_url or source.get("standard_url")
+    title = (source.get("standard") or {}).get("title")
+    standard = _link(title or "定级标准", standard_url) if standard_url or title else "未取得"
+    dashboard_url = source.get("dashboard_url")
+    metric_label = _link(metric.get("metric_name") or "未取得", dashboard_url)
+    data_source = _link("监控大盘", dashboard_url) if dashboard_url else "未取得可用监控大盘"
+    evidence_index = metric.get("evidence_index") or 0
+    evidence_metrics = result.get("evidence_metrics") or []
+    if result.get("evidence_file") and 0 < evidence_index <= len(evidence_metrics):
+        summary = evidence_metrics[evidence_index - 1]
+        start, end = (_format_time(summary.get(key)) for key in ("window_start", "window_end"))
+        data_source += f"；[分钟证据 Excel](<{result['evidence_file']}>)（第 {evidence_index} 个指标，{start}—{end}）"
+    elif dashboard_url:
+        data_source += "；分钟证据 Excel 未生成"
+    if source.get("error"):
+        data_source += f"；{source['error']}"
+    return metric_label, standard, data_source, source
+
+
+def _impact_lines(
+    business: str, metric: str, grade: str | None, amount: str, period: str, duration: Any,
+    drop: str, baseline_date: str, daily: str, deduction: str, standard: str, source: str,
+) -> list[str]:
+    return [
+        f"受影响业务方：{business}，影响指标：{metric}，定级：{grade or '待定'}",
+        f"影响指标量级：{amount}",
+        f"故障时段：{period}",
+        f"故障时长：{f'{duration} 分钟' if duration is not None else '待定'}",
+        f"事故时段影响指标下跌比例：{drop}，同比日期：{baseline_date}",
+        f"事故时段影响指标量占基线日总量比例：{daily}",
+        f"不可用时长扣除：{deduction}",
+        f"定级标准：{standard}",
+        f"故障数据源：{source}",
+    ]
+
+
+def _baseline_basis(baseline: dict[str, Any]) -> str:
+    selected_date = baseline.get("selected_date")
+    if not selected_date:
+        return "待定"
+    reference_date = baseline.get("reference_date")
+
+    def describe(candidate_date: str) -> str:
+        if not reference_date or baseline.get("selection_mode") == "fixed":
+            return candidate_date
+        offset = (date.fromisoformat(reference_date) - date.fromisoformat(candidate_date)).days
+        name = BASELINE_OFFSETS.get(offset)
+        return f"{candidate_date}（{name}，T−{offset} 天）" if name else candidate_date
+
+    if baseline.get("selection_mode") == "fixed":
+        reason = "用户指定"
+    elif baseline.get("selection_stage") == "expanded":
+        threshold = baseline.get("close_error_threshold")
+        gate = f"误差 ≤{float(threshold):.0%}" if threshold is not None else "贴合条件"
+        reason = f"前一天和前一周均未达到{gate}，加入前两周、前三周后选误差最小的一天"
+    else:
+        reason = "选同分钟曲线误差最小的候选"
+    candidates = []
+    for item in baseline.get("candidates", []):
+        candidate = describe(item["date"])
+        deviation = item.get("four_hour_curve_deviation")
+        if deviation is None:
+            candidates.append(f"{candidate} 不可用（{item.get('error', '数据不完整')}）")
+            continue
+        points = item.get("curve_comparison_window") or {}
+        counts = f"（同分钟配对 {points['minute_points']}/{points['expected_minute_points']}）" if points.get("expected_minute_points") else ""
+        candidates.append(f"{candidate} 误差 {_percentage(deviation)}{counts}")
+    comparison = f"。候选比较：{'；'.join(candidates)}" if candidates else ""
+    return f"{describe(selected_date)}。{reason}{comparison}"
+
+
+def _review_messages(metric: dict[str, Any]) -> list[str]:
+    messages = list(metric.get("review_items") or [])
+    window = metric.get("fault_window") or {}
+    start = window.get("start")
+    end = window.get("fault_end") or window.get("recovery_time")
+    if start and window.get("start_status") == "provisional" and not any("故障开始时间" in item for item in messages):
+        basis = window.get("start_basis") or "监控曲线开始低于同期基线"
+        messages.append(f"故障开始时间是否为 {_format_time(start)}？本次暂按该点计算。依据：{basis.rstrip('。')}。")
+    baseline = metric.get("baseline") or {}
+    deviation = (baseline.get("selected") or {}).get("four_hour_curve_deviation")
+    threshold = baseline.get("close_error_threshold")
+    if baseline.get("selection_stage") == "expanded" and deviation is not None and threshold is not None and float(deviation) > float(threshold):
+        messages.append(
+            f"所选基线 {baseline['selected_date']} 的曲线误差为 {_percentage(deviation)}，"
+            f"超过 {_percentage(threshold)}，请确认该日是否可作为同比基线。"
+        )
+    recovery = metric.get("recovery") or {}
+    if end and (
+        window.get("end_status") == "provisional" or recovery.get("status") == "provisional"
+    ) and not any("故障结束时间" in item for item in messages):
+        basis = window.get("end_reason") or "监控曲线在该处转为持续上涨"
+        messages.append(f"故障结束时间是否为 {_format_time(end)}？本次暂按该点计算。依据：{basis.rstrip('。')}。")
+    elif recovery.get("status") == "needs_attribution":
+        valleys = "、".join(_format_time(item["valley_time"]) for item in recovery.get("phases", []))
+        messages.append(f"回升后再次下跌，请确认是否由故障尚未恢复引起，并在候选谷底 {valleys} 中确认定级终点。")
+    elif recovery.get("status") == "unconfirmed" and not any("故障结束时间" in item for item in messages):
+        messages.append("故障结束时间：观察窗口内未找到有持续上涨证据的转折点，请确认指标从持续下跌转为回升的分钟。")
+    return messages
+
+
+def _metric_calculation(
+    metric: dict[str, Any], business: str, source: str, evidence: dict[str, Any],
+) -> list[str]:
+    window = metric.get("fault_window") or {}
+    baseline = metric.get("baseline") or {}
+    recovery = metric.get("recovery") or {}
+    name = metric.get("metric_name") or "未取得"
+    start = _format_time(window.get("start"))
+    reference = window.get("reference_time")
+    reference_note = f"（参考时间 {_format_time(reference)}）" if reference else ""
+    end = _format_time(window.get("recovery_time") or window.get("fault_end"))
+    end_basis = END_BASIS_LABELS.get(window.get("end_basis"))
+    end_note = f"（依据：{end_basis}）" if end_basis else ""
+    lines = [
+        f"核算对象：{business} · {name}",
+        f"基线选择：{_baseline_basis(baseline)}",
+        f"故障开始：{start}{reference_note}",
+        f"故障结束：{end}{end_note}",
+        f"故障数据源：{source}",
+    ]
+    if metric.get("metric_id"):
+        fields = [f"监控指标 ID {metric['metric_id']}"]
+        if evidence.get("value_field"):
+            fields.append(f"取数字段 {evidence['value_field']}")
+        if "dimensions" in evidence:
+            fields.append(f"过滤维度 {json.dumps(evidence['dimensions'], ensure_ascii=False, sort_keys=True)}")
+        lines.append(f"取数依据：{'；'.join(fields)}。")
+    for point in evidence.get("verified_metric_values", []):
+        role = "事故当天" if point["role"] == "actual" else "同比"
+        original = point["original_value"]
+        monitor_value = "缺失" if original is None else original
+        field = f"监控字段 {point['field']} " if point.get("field") else "监控"
+        lines.append(
+            f"用户核验分钟值：{_format_time(point['time'])}（{role}），"
+            f"采用 {point['value']}，{field}原返回 {monitor_value}。"
+        )
+    for comparison in evidence.get("verified_comparison", []):
+        lines.append(
+            f"单分钟同比：事故当天 {_format_time(comparison['actual_time'])} 实际 {comparison['actual']}，"
+            f"同比 {_format_time(comparison['baseline_time'])} 基线 {comparison['baseline']}，"
+            f"影响 {comparison['impact_units']}，下跌 {_percentage(comparison['drop_ratio'])}。"
+        )
+    if window.get("first_affected_minute"):
+        lines.append(f"首个明确受损分钟：{_format_time(window['first_affected_minute'])}。")
+    if window.get("start_evidence"):
+        points = "；".join(
+            f"{_format_time(point['time'])} {point['value']} / {point['baseline_value']}"
+            for point in window["start_evidence"]
+        )
+        lines.append(f"起点依据（实际值 / 同期基线）：{points}。")
+    if window.get("start_basis"):
+        lines.append(f"起点采用理由：{window['start_basis'].rstrip('。')}。")
+    if window.get("end_reason"):
+        lines.append(f"终点采用理由：{window['end_reason'].rstrip('。')}。")
+    if window.get("mitigation_time"):
+        lines.append(f"止损动作时间：{_format_time(window['mitigation_time'])}。")
+    for index, phase in enumerate(recovery.get("phases", []), 1):
+        valley = _format_time(phase["valley_time"])
+        recovery_start = _format_time(phase.get("candidate_time"))
+        phase_detail = (
+            f"候选谷底 {index} {valley}（{phase['valley_value']} / {phase['valley_baseline_value']}）"
+            f"，转折后首个上涨分钟 {recovery_start}"
+        )
+        if phase.get("decline_confirmation"):
+            start_point, end_point = phase["start"], phase["decline_confirmation"]
+            beginning = _format_time(start_point["time"])
+            ending = _format_time(end_point["time"])
+            phase_detail += (
+                f"，再次下跌 {beginning}（{start_point['value']} / {start_point['baseline_value']}）"
+                f"—{ending}（{end_point['value']} / {end_point['baseline_value']}）"
+            )
+        previous = phase.get("previous_valley")
+        if phase.get("turning_point_basis") == "deeper_minute_dip" and previous:
+            previous_ratio = float(previous["value"]) / float(previous["baseline_value"])
+            current_ratio = float(phase["valley_value"]) / float(phase["valley_baseline_value"])
+            phase_detail += (
+                f"，较前一转折 {_format_time(previous['time'])} 的同期比 {_percentage(previous_ratio)}"
+                f"继续降至 {_percentage(current_ratio)}，随后回升"
+            )
+        lowest = phase.get("lowest_point") or {}
+        if lowest.get("time") and lowest["time"] != phase["valley_time"]:
+            phase_detail += f"，首次最低点 {_format_time(lowest['time'])} 后未持续回升"
+        lines.append(f"曲线依据（实际值 / 同期基线）：{phase_detail}。")
+    if window.get("full_recovery"):
+        lines.append(f"完全恢复：{_format_time(window['full_recovery'])}。")
+    if "actual_total" in baseline:
+        lines.append(
+            f"计算依据：实际 A={baseline['actual_total']}；同比 B={baseline['baseline_total']}；"
+            f"影响 I={baseline['impact_units']}；基线日总量 C={baseline['daily_total']}。"
+            f"下跌比例=(B−A)/B，累计占比=I/C，取数字段 {metric.get('value_field', '待定')}。"
+        )
+        if window.get("window_start_inclusive") is False or window.get("first_affected_minute"):
+            lines.append("故障时长按结束时间减开始时间计算，影响统计排除开始分钟，包含结束分钟。")
+        elif window.get("end_status"):
+            lines.append("故障时长按结束时间减开始时间计算，影响量汇总覆盖起止分钟。")
+    policy_reason = (metric.get("policy_evaluation") or {}).get("reason")
+    if policy_reason:
+        lines.append(f"定级依据：{policy_reason.rstrip('。')}。")
+    reviews = metric.get("review_items") or []
+    extra = [message for message in metric.get("recovery_uncertainties", []) if message not in reviews]
+    if extra:
+        lines.append(f"观察限制：{'；'.join(extra)}。")
+    return lines
+
+
+def _render_factor(
+    business: str, factor: dict[str, Any], evidence: list[dict[str, Any]], grade: str | None,
+) -> tuple[list[str], list[str]]:
+    facts = factor.get("reported_facts") or {}
+    category = factor.get("category")
+    name = facts.get("metric") or DIRECT_CATEGORIES.get(category, "直接定级")
+    amount = facts.get("impact") or "待核实"
+    if category == "financial_loss" and not facts.get("impact"):
+        value = factor.get("loss_amount")
+        amount = f"资损金额 {value if value is not None else '待定'} {factor.get('currency') or ''}".rstrip()
+    if category == "monitoring_alert" and not facts.get("impact") and grade:
+        amount = factor.get("reason") or "待核实"
+    standard_url = factor.get("standard_url")
+    std = next((item for item in evidence if item.get("standard_url") == standard_url), {})
+    standard = _link((std.get("standard") or {}).get("title") or "定级标准", standard_url)
+    source = _link("事故事实证据", facts["source_url"]) if facts.get("source_url") else "本次提供的事故事实及定级标准"
+    start, end = (_format_time(facts.get(key)) for key in ("start", "end"))
+    deduction = "0 分钟（非核心指标定级）" if grade else "待定（定级因素待核实）"
+    impact = _impact_lines(
+        business, name, grade, amount, f"{start}—{end}", facts.get("duration_minutes"),
+        "不适用", "不适用", "不适用", deduction, standard, source,
+    )
+    basis = [
+        f"核算对象：{business} · {name}",
+        "基线选择：不适用",
+        f"故障开始：{start}",
+        f"故障结束：{end}",
+        f"故障数据源：{source}",
+        f"标准条款：{factor.get('standard_clause') or '待定'}",
+        f"定级依据：{factor.get('reason') or '待定'}",
+    ]
+    return impact, basis
+
+
+def _append_block(section: list[str], block: list[str]) -> None:
+    section.extend([*(line + "  " for line in block), ""])
 
 
 def render_incident_grading_report(result: dict[str, Any]) -> str:
-    """Build a fixed-order report from structured harness fields."""
-    grades = []
-    for business in result.get("business_results", []):
-        grade = business.get("final_grade") or business.get("highest_core_grade")
-        if grade is None:
-            metric_grades = [metric.get("core_grade") for metric in business.get("metrics", [])]
-            grade = min(
-                (item for item in metric_grades if isinstance(item, str) and item.startswith("P")),
-                key=lambda item: int(item[1:]),
-                default=None,
-            )
-        grades.append(grade)
-    grades = [grade for grade in grades if isinstance(grade, str) and grade.startswith("P")]
-    current_grade = min(grades, key=lambda grade: int(grade[1:])) if grades else result.get("final_grade")
-    final_grade = result.get("final_grade") or (
-        f"{current_grade}（按当前已获取信息）" if current_grade else "待定"
+    """Use the case, business and metric grades at their own levels."""
+    all_businesses = result.get("business_results") or [{}]
+    businesses = [item for item in all_businesses if item.get("status") != "skipped"]
+    grade = result.get("final_grade")
+    if grade is None and "final_grade_scope" not in result:
+        grade = min(
+            (value for item in businesses if (value := _business_grade(item)) in GRADE_ORDER),
+            key=GRADE_ORDER.__getitem__,
+            default=None,
+        )
+    unresolved_businesses = result.get("unresolved_businesses") or []
+    unassessed_dimensions = list(dict.fromkeys(
+        dimension for item in businesses for dimension in (item.get("unassessed_dimensions") or [])
+    ))
+    provisional = grade and (
+        result.get("status") == "pending"
+        or result.get("final_grade_scope") == "available_businesses"
+        or unresolved_businesses
+        or unassessed_dimensions
     )
-    if result.get("final_grade_scope") == "available_businesses" and current_grade:
-        final_grade = f"{current_grade}（按当前已获取信息）"
-    lines = [
-        "## 事故定级报告（智能体计算结果，供参考，最终以评审裁定为准）",
-        f"**最终定级：{final_grade}**",
-        "",
-    ]
-    for business_result in result.get("business_results") or [{}]:
-        business = business_result.get("business") or "未确认"
-        business_grade = business_result.get("final_grade") or business_result.get("highest_core_grade")
-        if business_grade is None:
-            metric_grades = [metric.get("core_grade") for metric in business_result.get("metrics", [])]
-            business_grade = min(
-                (item for item in metric_grades if isinstance(item, str) and item.startswith("P")),
-                key=lambda item: int(item[1:]),
-                default="待定",
-            )
-        metrics = business_result.get("metrics", [])
-        if not metrics:
-            factors = business_result.get("grading_factors", [])
-            if factors:
-                factor = factors[0]
-                category = factor.get("category")
-                evidence = business_result.get("evidence", [])
-                standard = next((item for item in evidence if item.get("standard_url")), {})
-                standard_url = factor.get("standard_url", standard.get("standard_url", ""))
-                standard_title = (standard.get("standard") or {}).get("title") or "定级标准"
-                facts = factor.get("reported_facts") or {}
-                category_name = {"data": "数据故障", "financial_loss": "资损故障", "monitoring_alert": "监控报警异常", "core_function": "核心功能故障"}.get(category, "直接定级")
-                if category == "financial_loss":
-                    impact_text = f"资损金额 {factor.get('loss_amount', '待定')} {factor.get('currency', '')}".rstrip()
-                elif category == "monitoring_alert":
-                    impact_text = "误报固定 P7" if factor.get("grade") == "P7" else "漏报沿用被漏报业务等级"
-                else:
-                    impact_text = "待核实"
-                duration = facts.get("duration_minutes")
-                period = f"{_format_time(facts['start'])}—{_format_time(facts['end'])}（事故事实）" if facts.get("start") and facts.get("end") else "待核实"
-                source = f"[事故记录]({facts['source_url']})" if facts.get("source_url") else "Cooper 定级标准及事故事实"
-                deduction = "0 分钟，计算公式：不适用（按非核心指标因素定级）" if factor.get("grade") else "待定，计算公式：待定（定级因素待核实）"
-                lines.extend([
-                    f"受影响业务方：{business}，定级：{business_grade}",
-                    f"影响指标：{facts.get('metric') or category_name}",
-                    f"影响指标量级：{facts.get('impact') or impact_text}",
-                    f"故障时段：{period}",
-                    f"故障时长：{f'{duration} 分钟（事故事实）' if duration is not None else '待核实'}",
-                    "事故时段影响指标下跌比例：不适用，同比日期：不适用",
-                    "事故时段影响指标量占基线日总量比例：不适用",
-                    f"不可用时长扣除：{deduction}",
-                    f"定级标准：[{standard_title}]({standard_url})" if standard_url else f"定级标准：{standard_title}",
-                    f"故障数据源：{source}",
-                    f"标准条款：{factor.get('standard_clause') or factor.get('reason') or '待定'}；判定依据：{factor.get('reason') or '待定'}",
-                    "",
-                ])
-                continue
-            lines.extend([
-                f"受影响业务方：{business}，定级：{business_grade}",
-                "影响指标：未取得",
-                "影响指标量级：待定",
-                "故障时段：未检出",
-                "故障时长：待定",
-                "事故时段影响指标下跌比例：待定，同比日期：待定",
-                "事故时段影响指标量占基线日总量比例：待定",
-                "不可用时长扣除：待定，计算公式：待定（定级因素或责任属性未确认）",
-                "定级标准：未取得",
-                "故障数据源：未取得有效监控数据",
-                "",
-            ])
+    total = f"{grade}（按当前已获取信息）" if provisional else grade or "待定"
+    if result.get("status") == "skipped":
+        total = "未定级（全部业务已跳过）"
+    summary = [REPORT_TITLE, "", GRADE_SECTION, "", f"**最终定级：{total}**", ""]
+    skipped = list(dict.fromkeys(item['business'] for item in all_businesses if item.get("status") == "skipped" and item.get("business")))
+    if skipped:
+        summary.extend([f"按定级口径跳过 {'、'.join(skipped)} 影响定级。", ""])
+    if unresolved_businesses:
+        unresolved = "、".join(name or "未确认业务方" for name in unresolved_businesses)
+        summary.extend([f"尚有业务或指标待核验，涉及 {unresolved}。", ""])
+    if unassessed_dimensions:
+        summary.extend([f"部分业务尚未评估 {'、'.join(unassessed_dimensions)} 等维度。", ""])
+
+    impact = [IMPACT_SECTION, ""]
+    review = [REVIEW_SECTION, ""]
+    basis = [BASIS_SECTION, ""]
+    if not businesses:
+        impact.extend(["本次无需要核算的业务指标。", ""])
+        basis.append("本次无指标取数或计算记录。")
+    seen_review = set()
+    for item in businesses:
+        business = item.get("business") or "未确认"
+        business_grade = _business_grade(item) or "待定"
+        partial = item.get("status") != "computed" or business in unresolved_businesses or item.get("unassessed_dimensions")
+        grade_label = "业务方当前最高等级" if partial else "业务方定级"
+        impact.extend([f"#### {business}（{grade_label}：{business_grade}）", ""])
+        metrics = item.get("metrics") or []
+        evidence = item.get("evidence") or []
+        if not metrics and item.get("grading_factors"):
+            block, calculation = _render_factor(business, item["grading_factors"][0], evidence, item.get("final_grade"))
+            _append_block(impact, block)
+            _append_block(basis, calculation)
             continue
+        if not metrics:
+            reasons = item.get("uncertainties") or result.get("uncertainties") or []
+            metrics = [{"metric_name": "未取得", "uncertainties": reasons}]
         for metric in metrics:
+            name, standard, source, provenance = _metric_source(result, metric, evidence)
             window = metric.get("fault_window") or {}
             baseline = metric.get("baseline") or {}
-            policy = metric.get("policy_evaluation") or {}
-            standard_url = policy.get("standard_url", "")
-            source = next(
-                (item for item in business_result.get("evidence", [])
-                 if metric.get("metric_id") and item.get("metric") == metric["metric_id"]),
-                next((item for item in business_result.get("evidence", [])
-                      if item.get("standard_url") == standard_url), {}),
-            )
-            dashboard = source.get("dashboard_url")
-            standard_title = (source.get("standard") or {}).get("title") or "定级标准"
-            evidence_file = result.get("evidence_file")
-            evidence_index = metric.get("evidence_index") or 0
-            if evidence_file and 0 < evidence_index <= len(result.get("evidence_metrics", [])):
-                summary = result["evidence_metrics"][evidence_index - 1]
-                source_value = (f"[分钟证据 Excel](<{evidence_file}>)（第 {evidence_index} 个指标，"
-                                f"{_format_time(summary['window_start'])}—{_format_time(summary['window_end'])}）")
-            else:
-                source_value = "分钟证据 Excel 未生成（窗口待确认或导出未完成）"
-            duration = metric.get("duration_minutes")
-            grade = metric.get("core_grade") or "待定"
-            unit = "单" if any(name in metric.get("metric_name", "") for name in ("接驾量", "完单量", "订单完成量")) else "待核实"
-            drop_ratio = metric.get("drop_ratio")
-            drop_text = f"{float(drop_ratio) * 100:.2f}%" if drop_ratio is not None else "待定"
-            metric_name = metric.get("metric_name", "待确认")
-            metric_label = f"[{metric_name}]({dashboard})" if dashboard else metric_name
+            reasons = metric.get("uncertainties") or []
+            if reasons and not metric.get("policy_evaluation") and not provenance.get("error"):
+                source += f"；{'；'.join(reasons)}"
+            start = _format_time(window.get("start"))
+            end = _format_time(window.get("recovery_time") or window.get("fault_end"))
+            end_basis = END_BASIS_LABELS.get(window.get("end_basis"))
+            window_notes = [f"截至{end_basis}"] if end_basis and end != "待定" else []
             recovery = metric.get("recovery") or {}
-            pending_recovery = recovery.get("status") in {"needs_attribution", "unconfirmed"}
-            recovery_time = window.get("recovery_time") or window.get("fault_end") or window.get("valley")
-            recovery_text = "待确认" if pending_recovery else _format_time(recovery_time)
-            duration_text = f"{duration} 分钟" if duration is not None else "待定"
-            selection_stage = baseline.get("selection_stage")
-            threshold = baseline.get("close_error_threshold")
-            if selection_stage == "recent":
-                mode = f"前一天、前一周中最贴合，达到误差 ≤{float(threshold):.0%} 的条件"
-            elif selection_stage == "expanded":
-                mode = "首轮无贴合且完整的曲线，扩展至前两周和前三周后择优"
-            elif baseline.get("selection_mode") == "fixed":
-                mode = "人工指定"
-            else:
-                mode = "按事故参考时间前的 4 小时曲线相似度"
-            lines.extend([
-                f"受影响业务方：{business}，定级：{business_grade}",
-                f"影响指标：{metric_label}",
-                f"影响指标量级：影响{metric.get('metric_name', '指标')} {baseline.get('impact_units', '待定')} {unit}",
-                f"故障时段：{_format_time(window.get('start'))}—{recovery_text}（截至谷底）",
-                f"故障时长：{duration_text}",
-                f"事故时段影响指标下跌比例：{drop_text}，同比日期：{baseline.get('selected_date', '待定')}",
-                f"事故时段影响指标量占基线日总量比例：{float(baseline['daily_impact_ratio']) * 100:.2f}%" if baseline.get("daily_impact_ratio") is not None else "事故时段影响指标量占基线日总量比例：待定",
-                f"不可用时长扣除：{_deduction(metric)}",
-                f"定级标准：[{standard_title}]({standard_url})；核心指标路径等级 {grade}" if standard_url else f"定级标准：{standard_title}；核心指标路径等级 {grade}",
-                f"故障数据源：{source_value}",
-                f"计算依据：实际总量 A={baseline.get('actual_total', '待定')}；同比故障窗口总量 B={baseline.get('baseline_total', '待定')}；受影响总量 I={baseline.get('impact_units', '待定')}；基线日全天总量 C={baseline.get('daily_total', '待定')}；取数字段 {metric.get('value_field', '待定')}。",
-                f"定级依据：{policy.get('reason') or '待核实'}。",
-                f"故障恢复时间（谷底）：{recovery_text}；整体回升起点：{_format_time(window.get('recovery_start')) if not pending_recovery else '见候选'}；完全恢复：{_format_time(window.get('full_recovery')) if not pending_recovery else '待确认'}。",
-                f"基线选择：{baseline.get('selected_date', '待定')}（{mode}）。候选比较：" + "；".join(
-                    f"{item.get('date')} 4 小时曲线误差 {float(item['four_hour_curve_deviation']) * 100:.2f}%"
-                    if item.get("four_hour_curve_deviation") is not None
-                    else f"{item.get('date')} 不可用：{item.get('error', '数据不完整')}"
-                    for item in baseline.get("candidates", [])
-                ),
-            ])
-            if window.get("start_evidence"):
-                reference_note = f"参考时间 {_format_time(window['reference_time'])}。" if window.get("reference_time") else ""
-                lines.append("起点依据（实际值 / 同期基线）：" + reference_note + "；".join(
-                    f"{_format_time(point['time'])} {point['value']} / {point['baseline_value']}"
-                    for point in window["start_evidence"]
-                ) + "。")
-            phases = recovery.get("phases", [])
-            for i, phase in enumerate(phases, 1):
-                renewed = phase.get("decline_confirmation")
-                decline = (
-                    f"再次下跌 {_format_time(phase['start']['time'])}（{phase['start']['value']} / {phase['start']['baseline_value']}）"
-                    f"至 {_format_time(renewed['time'])}（{renewed['value']} / {renewed['baseline_value']}）。" if renewed else ""
-                )
-                label = f"候选谷底 {i}" if pending_recovery or len(phases) > 1 else "谷底依据"
-                detail = (
-                    f"整体回升起点 {_format_time(phase['candidate_time'])}（{phase['candidate_value']} / {phase['candidate_baseline_value']}）。"
-                    if phase["candidate_time"] else "整体回升未确认。"
-                )
-                lines.append(
-                    f"- {label}（实际值 / 同期基线）：{_format_time(phase['valley_time'])}"
-                    f"（{phase['valley_value']} / {phase['valley_baseline_value']}）。{decline}{detail}"
-                )
-                for name, points in (
-                    ("再次下跌证据", phase.get("decline_evidence")),
-                    ("整体回升证据", phase.get("confirmation")),
-                ):
-                    if points:
-                        lines.append(f"  {name}（实际值 / 同期基线）：" + "；".join(
-                            f"{_format_time(point['time'])} {point['value']} / {point['baseline_value']}"
-                            for point in points
-                        ) + "。")
-            lines.append("")
-    unresolved_dimensions = [
-        item for item in result.get("uncertainties", [])
-        if "核心功能、体验、资损、舆情" in item or "case 最终等级" in item
-    ]
-    if unresolved_dimensions and current_grade:
-        lines.append("说明：以上等级按当前已获取的指标信息计算，未采集的其他影响维度未计入。")
-    lines.extend(
-        f"待处理：{item}" for item in result.get("uncertainties", [])
-        if item not in unresolved_dimensions
-    )
-    return "\n".join(line + "  " if line.startswith(REPORT_FIELDS) else line for line in lines).rstrip()
+            if end != "待定" and (
+                "provisional" in (window.get("start_status"), window.get("end_status"), recovery.get("status"))
+            ):
+                window_notes.insert(0, "暂按此时段计算")
+            period = f"{start}—{end}" + (f"（{'，'.join(window_notes)}）" if window_notes else "")
+            amount = baseline.get("impact_units", "待定")
+            if amount != "待定" and any(word in metric.get("metric_name", "") for word in ("订单", "完单", "发单", "接驾")):
+                amount = f"{amount} 单"
+            duration = metric.get("duration_minutes", window.get("duration_minutes"))
+            metric_grade = metric.get("core_grade")
+            if not metric_grade and (metric.get("policy_evaluation") or {}).get("outcome") == "not_triggered":
+                metric_grade = "未达到基础业务定级门槛"
+            _append_block(impact, _impact_lines(
+                business, name, metric_grade, amount, period, duration,
+                _percentage(metric.get("drop_ratio")), baseline.get("selected_date", "待定"),
+                _percentage(baseline.get("daily_impact_ratio")), _deduction(metric), standard, source,
+            ))
+            _append_block(basis, _metric_calculation(metric, business, source, provenance))
+            for message in _review_messages(metric):
+                entry = f"{business} · {metric.get('metric_name') or '未取得'}：{message}"
+                if entry not in seen_review:
+                    review.append(f"- {REVIEW_PREFIX}{escape(entry)}</strong>")
+                    seen_review.add(entry)
+    if not seen_review:
+        review.append("当前无需要人工确认的事项。")
+    return "\n".join([*summary, *impact, *review, "", *basis]).rstrip()
 
 
 def validate_incident_grading_report(report: str, block_count: int) -> None:
-    if not report.startswith("## 事故定级报告（智能体计算结果，供参考，最终以评审裁定为准）\n**最终定级："):
-        raise ValueError("定级报告缺少固定标题或首行最终定级")
-    labels = [label for line in report.splitlines() for label in REPORT_FIELDS if line.startswith(label)]
-    if tuple(labels) != REPORT_FIELDS * block_count:
-        raise ValueError("定级报告字段组数或字段顺序不符合模板")
+    lines = report.splitlines()
+    if not lines or lines[0] != REPORT_TITLE or not any(line.startswith("**最终定级：") for line in lines[:6]):
+        raise ValueError("定级报告缺少固定标题或总体定级")
+    if tuple(line for line in lines if line in REPORT_SECTIONS) != REPORT_SECTIONS:
+        raise ValueError("定级报告分节或顺序不符合模板")
+    impact = lines[lines.index(IMPACT_SECTION) + 1:lines.index(REVIEW_SECTION)]
+    labels = tuple(label for line in impact for label in IMPACT_FIELDS if line.startswith(label))
+    if labels != IMPACT_FIELDS * block_count:
+        raise ValueError("事故影响字段组数或字段顺序不符合模板")
+    headings = [line for line in impact if line.startswith(IMPACT_FIELDS[0])]
+    if any("，影响指标：" not in line or "，定级：" not in line for line in headings):
+        raise ValueError("事故影响缺少指标名称或指标等级")
+    review = lines[lines.index(REVIEW_SECTION) + 1:lines.index(BASIS_SECTION)]
+    if any(not line.startswith(f"- {REVIEW_PREFIX}") or not line.endswith("</strong>") for line in review if line.strip() and line != "当前无需要人工确认的事项。"):
+        raise ValueError("待人工确认事项须用红色粗体")
+    basis = lines[lines.index(BASIS_SECTION) + 1:]
+    labels = tuple(label for line in basis for label in BASIS_FIELDS if line.startswith(label))
+    if labels != BASIS_FIELDS * block_count:
+        raise ValueError("计算依据字段组数或字段顺序不符合模板")
